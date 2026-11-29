@@ -681,6 +681,18 @@ with `remote_viewport_fixed`. The host and MCP executable must both include
 orientation support; all remote creates use a separate versioned queue, including configured orientation without a per-call override so an
 older host cannot silently ignore the override.
 
+## BrowserStack Local tunnels
+
+A configured target backed by the `browserstack` adapter accepts optional
+`local: true` and `local_identifier: "<id>"` fields (1–128 printable
+non-whitespace ASCII characters; `local_identifier` requires `local: true`).
+The adapter maps them to `bstack:options.local` and
+`bstack:options.localIdentifier` to route the remote browser through an
+externally started `BrowserStackLocal` tunnel. `browserctl` never downloads,
+spawns, or manages the `BrowserStackLocal` process, and rejects `local` /
+`localIdentifier` inside `capability_extensions` or on non-`browserstack`
+adapters.
+
 ### Native VNC video recording
 
 `device_panel` supports `{"operation":"video","panel_id":"<owned id>","action":"start"}`,

@@ -87,6 +87,7 @@ fn capabilities_for(
     target_name: &str,
     target: &RemoteTargetProfile,
 ) -> Result<Value, RemoteConfigError> {
+    target.validate(target_name)?;
     let mut capabilities = Map::new();
     capabilities.insert("browserName".into(), Value::String(target.browser_name.clone()));
     capabilities.insert("platformName".into(), Value::String(target.platform_name.clone()));
@@ -96,6 +97,11 @@ fn capabilities_for(
     let device = &target.device;
     match adapter {
         RemoteAdapterKind::Webdriver => {
+            if target.local {
+                return Err(RemoteConfigError::LocalUnsupportedByAdapter {
+                    target: target_name.to_string(),
+                });
+            }
             if let Some(orientation) = target.orientation {
                 capabilities.insert(
                     "appium:orientation".into(),
@@ -134,6 +140,12 @@ fn capabilities_for(
                 }
                 if device.kind == DeviceKind::Physical {
                     options.insert("realMobile".into(), Value::String("true".into()));
+                }
+                if target.local {
+                    options.insert("local".into(), Value::Bool(true));
+                    if let Some(local_identifier) = &target.local_identifier {
+                        options.insert("localIdentifier".into(), Value::String(local_identifier.clone()));
+                    }
                 }
             }
         }
@@ -211,5 +223,71 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn browserstack_local_options_emit_only_when_configured_and_validate_adapter() {
+        let bstack_provider: RemoteProviderProfile =
+            serde_json::from_value(json!({"adapter":"browserstack","endpoint":"https://hub.example.test"})).unwrap();
+        let webdriver_provider: RemoteProviderProfile =
+            serde_json::from_value(json!({"adapter":"webdriver","endpoint":"https://grid.example.test"})).unwrap();
+
+        let plain: RemoteTargetProfile =
+            serde_json::from_value(json!({"provider":"grid","browser_name":"Chrome","platform_name":"OS X"})).unwrap();
+        let plain_req =
+            configured_remote_request(&bstack_provider, &plain, "mac_chrome", None, "synthetic".into()).unwrap();
+        assert!(plain_req.capabilities["bstack:options"].get("local").is_none());
+        assert!(
+            plain_req.capabilities["bstack:options"]
+                .get("localIdentifier")
+                .is_none()
+        );
+
+        let local_only: RemoteTargetProfile = serde_json::from_value(
+            json!({"provider":"grid","browser_name":"Chrome","platform_name":"OS X","local":true}),
+        )
+        .unwrap();
+        let local_req =
+            configured_remote_request(&bstack_provider, &local_only, "mac_local", None, "synthetic".into()).unwrap();
+        assert_eq!(local_req.capabilities["bstack:options"]["local"], json!(true));
+        assert!(
+            local_req.capabilities["bstack:options"]
+                .get("localIdentifier")
+                .is_none()
+        );
+
+        let with_id: RemoteTargetProfile = serde_json::from_value(json!({
+            "provider":"grid","browser_name":"Chrome","platform_name":"OS X",
+            "local":true,"local_identifier":"dev-tunnel_1"
+        }))
+        .unwrap();
+        let id_req =
+            configured_remote_request(&bstack_provider, &with_id, "mac_local_id", None, "synthetic".into()).unwrap();
+        assert_eq!(id_req.capabilities["bstack:options"]["local"], json!(true));
+        assert_eq!(
+            id_req.capabilities["bstack:options"]["localIdentifier"],
+            json!("dev-tunnel_1")
+        );
+
+        assert_eq!(
+            configured_remote_request(&webdriver_provider, &local_only, "wd_local", None, "synthetic".into())
+                .expect_err("webdriver adapter must reject local tunnel"),
+            RemoteConfigError::LocalUnsupportedByAdapter {
+                target: "wd_local".into()
+            }
+        );
+
+        let orphan_id: RemoteTargetProfile = serde_json::from_value(json!({
+            "provider":"grid","browser_name":"Chrome","platform_name":"OS X",
+            "local_identifier":"dev-1"
+        }))
+        .unwrap();
+        assert_eq!(
+            configured_remote_request(&bstack_provider, &orphan_id, "orphan", None, "synthetic".into())
+                .expect_err("local_identifier without local: true must fail"),
+            RemoteConfigError::LocalIdentifierRequiresLocal {
+                target: "orphan".into()
+            }
+        );
     }
 }

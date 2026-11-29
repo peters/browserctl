@@ -188,6 +188,8 @@ pub fn target_profile(device: &CatalogDevice) -> RemoteTargetProfile {
             os_version: Some(device.os_version.clone()),
         },
         orientation: None,
+        local: false,
+        local_identifier: None,
         capability_extensions: BTreeMap::new(),
     }
 }

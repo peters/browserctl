@@ -46,7 +46,9 @@ impl ExtensionProblem {
     pub const fn describe(self) -> &'static str {
         match self {
             Self::NotNamespaced => "must be a namespaced `vendor:name` capability",
-            Self::ConflictsWithNormalizedField => "duplicates a normalized target field (browser, platform, device)",
+            Self::ConflictsWithNormalizedField => {
+                "duplicates a normalized target field (browser, platform, device, orientation, local)"
+            }
             Self::CarriesCredential => "would put a credential into the public capabilities map; bind it instead",
             Self::InvalidOptionKey => "has an option key that is not a plain identifier (letters, digits, . _ -)",
             Self::NotAnObject => "must be an object because the provider adapter adds the device request to it",
@@ -128,6 +130,15 @@ pub enum RemoteConfigError {
         target: String,
         field: &'static str,
     },
+    LocalUnsupportedByAdapter {
+        target: String,
+    },
+    LocalIdentifierRequiresLocal {
+        target: String,
+    },
+    InvalidLocalIdentifier {
+        target: String,
+    },
     InvalidCapabilityExtension {
         target: String,
         key: String,
@@ -207,6 +218,21 @@ impl fmt::Display for RemoteConfigError {
                 write!(
                     formatter,
                     "target `{target}`: device.{field} must be 1-128 printable ASCII characters"
+                )
+            }
+            Self::LocalUnsupportedByAdapter { target } => {
+                write!(
+                    formatter,
+                    "target `{target}`: local tunnel is supported only with the browserstack adapter"
+                )
+            }
+            Self::LocalIdentifierRequiresLocal { target } => {
+                write!(formatter, "target `{target}`: local_identifier requires local: true")
+            }
+            Self::InvalidLocalIdentifier { target } => {
+                write!(
+                    formatter,
+                    "target `{target}`: local_identifier must be 1-128 printable non-whitespace ASCII characters"
                 )
             }
             Self::InvalidCapabilityExtension { target, key, problem } => {

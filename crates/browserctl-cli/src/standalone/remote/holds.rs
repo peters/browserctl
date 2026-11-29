@@ -368,6 +368,8 @@ fn restore(journal: &Path, record: &Record, config: &HostConfig) -> Option<Remot
         platform_name: "recovery".into(),
         device: DeviceRequirement::default(),
         orientation: None,
+        local: false,
+        local_identifier: None,
         capability_extensions: BTreeMap::new(),
     };
     let request = browserctl_core::remote_config::configured_remote_request(
