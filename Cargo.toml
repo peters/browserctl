@@ -1,0 +1,72 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/browserctl-protocol",
+    "crates/browserctl-core",
+    "crates/browserctl-control",
+    "crates/browserctl-mcp",
+    "crates/browserctl-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+description = "Standalone browser automation engine, MCP server, and CLI"
+repository = "https://github.com/peters/browserctl"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+struct_excessive_bools = "allow"
+assert_is_empty = "allow"
+
+[workspace.dependencies]
+browserctl-protocol = { path = "crates/browserctl-protocol", version = "0.1.0" }
+browserctl-core = { path = "crates/browserctl-core", version = "0.1.0" }
+browserctl-control = { path = "crates/browserctl-control", version = "0.1.0" }
+browserctl-mcp = { path = "crates/browserctl-mcp", version = "0.1.0" }
+
+atomicwrites = "0.4.4"
+base64 = "0.23.1"
+libc = "0.2.189"
+mime_guess = "2.0"
+png = "0.18.1"
+rav1e = { version = "0.8.1", default-features = false, features = ["asm", "threading"] }
+ring = "0.17.14"
+rmcp = { version = "3.5.0", default-features = false, features = ["macros", "server", "transport-io"] }
+same-file = "1.0"
+schemars = "1.2.2"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+serde_yaml = "0.9.34"
+sha2 = { version = "0.11.0", default-features = false }
+tempfile = "3.27.0"
+thiserror = "2.0.20"
+tokio = { version = "1.53.1", features = ["rt", "macros", "time"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+tungstenite = "0.30.0"
+ureq = { version = "3.4.0", default-features = false, features = ["json", "rustls"] }
+url = "2.5.8"
+uuid = { version = "1.24.1", features = ["serde", "v4"] }
+zeroize = "1.9.0"
+zip = { version = "9.0.0", default-features = false }
+zune-jpeg = "0.5.15"
+
+[profile.release]
+lto = "thin"
+strip = true
+
+[profile.test]
+opt-level = 1
+
+[profile.test.package.ring]
+opt-level = 3
+
+[profile.test.package.sha2]
+opt-level = 3
