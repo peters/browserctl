@@ -39,6 +39,14 @@ pub struct RemoteTargetProfile {
     pub device: DeviceRequirement,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orientation: Option<super::RemoteOrientation>,
+    /// Route this `BrowserStack` session through an externally started
+    /// `BrowserStackLocal` tunnel (`bstack:options.local`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local: bool,
+    /// Identifier of an externally started `BrowserStackLocal` tunnel
+    /// (`bstack:options.localIdentifier`). Requires `local: true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_identifier: Option<String>,
     /// Namespaced provider capabilities (`vendor:name`). Standard capabilities,
     /// normalized target fields and credentials are rejected here.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -59,6 +67,8 @@ const NORMALIZED_NAMES: &[&str] = &[
     "device",
     "orientation",
     "deviceorientation",
+    "local",
+    "localidentifier",
 ];
 
 /// Exact capability names (lowercased, separators removed) that identify a
@@ -78,7 +88,11 @@ const CREDENTIAL_FRAGMENTS: &[&str] = &[
 ];
 
 impl RemoteTargetProfile {
-    pub(super) fn validate(&self, target: &str) -> Result<(), RemoteConfigError> {
+    /// Validate target fields, local-tunnel options, and capability extensions.
+    ///
+    /// # Errors
+    /// Returns the first [`RemoteConfigError`] naming identifiers only.
+    pub fn validate(&self, target: &str) -> Result<(), RemoteConfigError> {
         if !printable_ascii(&self.browser_name, 64) {
             return Err(RemoteConfigError::InvalidBrowserName {
                 target: target.to_string(),
@@ -94,6 +108,18 @@ impl RemoteTargetProfile {
                 return Err(RemoteConfigError::InvalidDeviceField {
                     target: target.to_string(),
                     field,
+                });
+            }
+        }
+        if let Some(local_identifier) = &self.local_identifier {
+            if !self.local {
+                return Err(RemoteConfigError::LocalIdentifierRequiresLocal {
+                    target: target.to_string(),
+                });
+            }
+            if !non_whitespace_printable_ascii(local_identifier, 128) {
+                return Err(RemoteConfigError::InvalidLocalIdentifier {
+                    target: target.to_string(),
                 });
             }
         }
@@ -171,6 +197,10 @@ fn name_problem(name: &str) -> Option<ExtensionProblem> {
         return Some(ExtensionProblem::ConflictsWithNormalizedField);
     }
     None
+}
+
+fn non_whitespace_printable_ascii(value: &str, max_len: usize) -> bool {
+    !value.is_empty() && value.len() <= max_len && value.chars().all(|c| c.is_ascii_graphic())
 }
 
 fn printable_ascii(value: &str, max_len: usize) -> bool {

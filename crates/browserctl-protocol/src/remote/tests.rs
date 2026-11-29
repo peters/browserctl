@@ -19,7 +19,7 @@ const SAMPLE: &str = r#"{
       "browser_name": "safari",
       "platform_name": "iOS",
       "device": {"kind": "physical", "model": "iPhone 16", "os_version": "18"},
-      "capability_extensions": {"appium:automationName": "XCUITest", "bstack:options": {"local": "false"}}
+      "capability_extensions": {"appium:automationName": "XCUITest", "bstack:options": {"networkLogs": "true"}}
     }
   }
 }"#;
@@ -468,7 +468,7 @@ fn benign_namespaced_extensions_are_accepted() {
         ("appium:newCommandTimeout", serde_json::json!(60)),
         (
             "bstack:options",
-            serde_json::json!({"local": "false", "idleTimeout": 60, "projectName": "horizon"}),
+            serde_json::json!({"networkLogs": "true", "idleTimeout": 60, "projectName": "horizon"}),
         ),
     ] {
         target.capability_extensions.insert(key.into(), value);
@@ -520,6 +520,8 @@ fn import_adds_new_definitions_and_keeps_local_bindings() {
                 os_version: None,
             },
             orientation: None,
+            local: false,
+            local_identifier: None,
             capability_extensions: BTreeMap::new(),
         },
     );
@@ -823,6 +825,83 @@ fn orientation_round_trips_and_rejects_conflicting_extensions() {
             .insert("vendor:options".into(), extension);
         assert!(matches!(
             config.validate_definition(),
+            Err(RemoteConfigError::InvalidCapabilityExtension {
+                problem: ExtensionProblem::ConflictsWithNormalizedField,
+                ..
+            })
+        ));
+    }
+}
+
+#[test]
+fn local_tunnel_round_trips_validates_and_rejects_conflicting_extensions() {
+    let mut config = sample();
+    config.providers.get_mut("device_cloud").unwrap().adapter = RemoteAdapterKind::Browserstack;
+    assert!(!config.targets["ios_phone"].local);
+    assert_eq!(config.targets["ios_phone"].local_identifier, None);
+
+    let target = config.targets.get_mut("ios_phone").unwrap();
+    target.local = true;
+    target.local_identifier = Some("dev-tunnel_1".into());
+    config
+        .validate_definition()
+        .expect("browserstack local target validates");
+
+    let encoded = serde_json::to_string(&config).unwrap();
+    let decoded: RemoteBrowserConfig = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(decoded, config);
+
+    let mut plain = sample();
+    let plain_encoded = serde_json::to_string(&plain).unwrap();
+    assert!(!plain_encoded.contains("\"local\""), "false default is omitted");
+    assert!(!plain_encoded.contains("local_identifier"));
+
+    // Webdriver adapter rejects local: true.
+    plain.targets.get_mut("ios_phone").unwrap().local = true;
+    assert_eq!(
+        plain.validate_definition().expect_err("webdriver rejects local"),
+        RemoteConfigError::LocalUnsupportedByAdapter {
+            target: "ios_phone".into()
+        }
+    );
+
+    // local_identifier without local: true is rejected.
+    let mut orphan = config.clone();
+    orphan.targets.get_mut("ios_phone").unwrap().local = false;
+    assert_eq!(
+        orphan.validate_definition().expect_err("orphan local_identifier"),
+        RemoteConfigError::LocalIdentifierRequiresLocal {
+            target: "ios_phone".into()
+        }
+    );
+
+    // Malformed local_identifier values are rejected.
+    for bad in ["", "has space", "bad\nline", &"x".repeat(129)] {
+        let mut invalid = config.clone();
+        invalid.targets.get_mut("ios_phone").unwrap().local_identifier = Some(bad.into());
+        assert_eq!(
+            invalid.validate_definition().expect_err(bad),
+            RemoteConfigError::InvalidLocalIdentifier {
+                target: "ios_phone".into()
+            }
+        );
+    }
+
+    // Raw local / localIdentifier capability extensions conflict with normalized fields.
+    for extension in [
+        serde_json::json!({"local": true}),
+        serde_json::json!({"localIdentifier": "dev-1"}),
+        serde_json::json!({"local_identifier": "dev-1"}),
+    ] {
+        let mut conflicting = config.clone();
+        conflicting
+            .targets
+            .get_mut("ios_phone")
+            .unwrap()
+            .capability_extensions
+            .insert("bstack:options".into(), extension);
+        assert!(matches!(
+            conflicting.validate_definition(),
             Err(RemoteConfigError::InvalidCapabilityExtension {
                 problem: ExtensionProblem::ConflictsWithNormalizedField,
                 ..

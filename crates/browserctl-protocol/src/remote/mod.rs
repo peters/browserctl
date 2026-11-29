@@ -113,6 +113,9 @@ impl RemoteBrowserConfig {
                 });
             };
             target.validate(name)?;
+            if target.local && provider.adapter != RemoteAdapterKind::Browserstack {
+                return Err(RemoteConfigError::LocalUnsupportedByAdapter { target: name.clone() });
+            }
             if provider.adapter == RemoteAdapterKind::Browserstack
                 && target
                     .capability_extensions
