@@ -11,6 +11,10 @@ pub enum BrowserCommand {
         width: u32,
         height: u32,
     },
+    /// Set page zoom in percent (`25..=500`, `100` resets to unscaled).
+    SetZoom {
+        percent: u32,
+    },
     /// Rotate a remote device and await measured acknowledgement.
     Orientation {
         action_id: String,

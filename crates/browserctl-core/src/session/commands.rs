@@ -120,37 +120,10 @@ impl DriverState {
         command: BrowserCommand,
         user_origin: bool,
     ) -> Result<bool, BrowserControlFailure> {
-        if user_origin && is_user_activity(&command) {
-            self.stamp_user_active();
-        }
-        if matches!(
-            &command,
-            BrowserCommand::Navigate(_)
-                | BrowserCommand::Reload
-                | BrowserCommand::Back
-                | BrowserCommand::Forward
-                | BrowserCommand::SetViewport { .. }
-                | BrowserCommand::Input(_)
-                | BrowserCommand::NativeSelectChoose { .. }
-                | BrowserCommand::NativeSelectDismiss
-        ) {
-            self.interaction_started_at.get_or_insert_with(Instant::now);
-        }
-        if !matches!(command, BrowserCommand::Input(_)) {
-            self.vertical_scrollbar_drag = None;
-        }
+        self.record_command_activity(&command, user_origin);
         match command {
             BrowserCommand::Orientation { .. } => {
-                let _ = event_tx.send(super::BrowserEvent::OrientationChanged(
-                    crate::remote::RemoteOrientationView {
-                        state: crate::remote::RemoteOrientationState {
-                            support: crate::remote::OrientationSupport::Unsupported,
-                            applied: None,
-                        },
-                        error: Some("orientation_unsupported: local browsers use viewport resize".into()),
-                        ..Default::default()
-                    },
-                ));
+                Self::report_local_orientation_unsupported(event_tx);
                 Ok(false)
             }
             BrowserCommand::Stop => Ok(true),
@@ -162,24 +135,7 @@ impl DriverState {
                 self.navigate_to(link, event_tx, frame_slot, &url)?;
                 Ok(false)
             }
-            BrowserCommand::Reload => {
-                self.invalidate_scrollbar_layout(event_tx);
-                self.supersede_pending_navigation(Instant::now());
-                // Marked before dispatch: events routed during the command's
-                // round trip (a fast reload's commit or stop) may already
-                // clear it, and must not be overwritten afterwards.
-                self.top_frame_navigating = true;
-                match self.send_page_command(link, event_tx, frame_slot, "Page.reload", &serde_json::json!({})) {
-                    Ok(_) => {
-                        self.pending_restart_at = Some(Instant::now());
-                        Ok(false)
-                    }
-                    Err(error) => {
-                        self.top_frame_navigating = false;
-                        Err(self.page_command_failure(event_tx, "reload", "protocol_error", error.to_string()))
-                    }
-                }
-            }
+            BrowserCommand::Reload => self.reload_page(link, event_tx, frame_slot),
             BrowserCommand::Back => {
                 self.invalidate_scrollbar_layout(event_tx);
                 self.navigate_history(link, event_tx, frame_slot, -1)?;
@@ -191,8 +147,11 @@ impl DriverState {
                 Ok(false)
             }
             BrowserCommand::SetViewport { width, height } => {
-                self.vertical_scrollbar_drag = None;
                 self.set_viewport(link, event_tx, frame_slot, width, height);
+                Ok(false)
+            }
+            BrowserCommand::SetZoom { percent } => {
+                self.set_zoom(link, event_tx, frame_slot, percent);
                 Ok(false)
             }
             BrowserCommand::Input(input) => self.dispatch_page_input(link, event_tx, frame_slot, input),
@@ -221,6 +180,66 @@ impl DriverState {
                     )));
                 }
                 Ok(false)
+            }
+        }
+    }
+
+    fn record_command_activity(&mut self, command: &BrowserCommand, user_origin: bool) {
+        if user_origin && is_user_activity(command) {
+            self.stamp_user_active();
+        }
+        if matches!(
+            command,
+            BrowserCommand::Navigate(_)
+                | BrowserCommand::Reload
+                | BrowserCommand::Back
+                | BrowserCommand::Forward
+                | BrowserCommand::SetViewport { .. }
+                | BrowserCommand::SetZoom { .. }
+                | BrowserCommand::Input(_)
+                | BrowserCommand::NativeSelectChoose { .. }
+                | BrowserCommand::NativeSelectDismiss
+        ) {
+            self.interaction_started_at.get_or_insert_with(Instant::now);
+        }
+        if !matches!(command, BrowserCommand::Input(_)) {
+            self.vertical_scrollbar_drag = None;
+        }
+    }
+
+    fn report_local_orientation_unsupported(event_tx: &BrowserEventSender) {
+        let _ = event_tx.send(super::BrowserEvent::OrientationChanged(
+            crate::remote::RemoteOrientationView {
+                state: crate::remote::RemoteOrientationState {
+                    support: crate::remote::OrientationSupport::Unsupported,
+                    applied: None,
+                },
+                error: Some("orientation_unsupported: local browsers use viewport resize".into()),
+                ..Default::default()
+            },
+        ));
+    }
+
+    fn reload_page(
+        &mut self,
+        link: &mut CdpLink,
+        event_tx: &BrowserEventSender,
+        frame_slot: &Arc<FrameSlot>,
+    ) -> Result<bool, BrowserControlFailure> {
+        self.invalidate_scrollbar_layout(event_tx);
+        self.supersede_pending_navigation(Instant::now());
+        // Marked before dispatch: events routed during the command's
+        // round trip (a fast reload's commit or stop) may already
+        // clear it, and must not be overwritten afterwards.
+        self.top_frame_navigating = true;
+        match self.send_page_command(link, event_tx, frame_slot, "Page.reload", &serde_json::json!({})) {
+            Ok(_) => {
+                self.pending_restart_at = Some(Instant::now());
+                Ok(false)
+            }
+            Err(error) => {
+                self.top_frame_navigating = false;
+                Err(self.page_command_failure(event_tx, "reload", "protocol_error", error.to_string()))
             }
         }
     }
@@ -518,6 +537,27 @@ impl DriverState {
         self.apply_pending_viewport(link, event_tx, frame_slot);
     }
 
+    fn set_zoom(
+        &mut self,
+        link: &mut CdpLink,
+        event_tx: &BrowserEventSender,
+        frame_slot: &Arc<FrameSlot>,
+        percent: u32,
+    ) {
+        let percent = percent.clamp(crate::MIN_ZOOM_PERCENT, crate::MAX_ZOOM_PERCENT);
+        self.finish_pending_resize("viewport_superseded", "a newer viewport change replaced this request");
+        self.viewport_policy
+            .commit(super::viewport::ViewportChange::Zoom(Some(percent)));
+        frame_slot.set_zoom_percent(self.viewport_policy.zoom_percent());
+        frame_slot.set_has_explicit_viewport(self.viewport_policy.has_explicit());
+        let [width, height] = self.viewport_policy.applied();
+        if !self.queue_viewport(width, height) {
+            frame_slot.set_viewport_override(self.viewport_policy.frame_override());
+            return;
+        }
+        self.apply_pending_viewport(link, event_tx, frame_slot);
+    }
+
     fn queue_viewport(&mut self, width: u32, height: u32) -> bool {
         if width == 0 || height == 0 {
             return false;
@@ -570,7 +610,7 @@ impl DriverState {
             Ok(_) if self.session_id != bound_session => self.viewport_retry_at = None,
             Ok(_) => {
                 self.commit_viewport(width, height, event_tx);
-                frame_slot.set_viewport_override(self.viewport_policy.frame_override());
+                self.viewport_policy.publish_to(frame_slot);
                 self.pending_viewport_capture_at = Some(Instant::now() + VIEWPORT_CAPTURE_DELAY);
             }
             Err(error) => {
@@ -885,6 +925,45 @@ mod tests {
             ),
             (Some(500), Some(350))
         );
+    }
+
+    #[test]
+    fn set_zoom_shares_the_page_zoom_policy_without_stacking_on_mcp_zoom() {
+        let (url, server) = metrics_server(false);
+        let mut state = driver_state();
+        state.session_id = Some("page".into());
+        let slot = Arc::clone(&state.config.frame_slot);
+        let events = test_events();
+        let mut link = crate::cdp::CdpLink::connect(&url).unwrap();
+
+        state.set_viewport(&mut link, &events, &slot, 1280, 800);
+        state.set_zoom(&mut link, &events, &slot, 200);
+
+        assert_eq!((state.viewport_w, state.viewport_h), (640, 400));
+        assert_eq!(slot.zoom_percent(), 200);
+        assert!(!slot.has_explicit_viewport());
+        assert_eq!(slot.viewport_override(), Some([640, 400]));
+
+        let mcp_zoom = crate::AgentAction {
+            action_id: "zoom-200".into(),
+            actor: "agent".into(),
+            requested_at_millis: crate::navigation::now_millis(),
+            action: crate::BrowserControlAction::Zoom {
+                percent: Some(200),
+                timeout_millis: 2_000,
+            },
+        };
+        let pending = super::super::viewport::PendingResize::new(&mcp_zoom, state.viewport_policy).unwrap();
+        assert_eq!(pending.target, [640, 400], "MCP zoom must not stack on UI SetZoom");
+
+        state.set_zoom(&mut link, &events, &slot, 100);
+        assert_eq!((state.viewport_w, state.viewport_h), (1280, 800));
+        assert_eq!(slot.zoom_percent(), 100);
+        assert!(!slot.has_explicit_viewport());
+        assert_eq!(slot.viewport_override(), None);
+
+        drop(link);
+        let _ = server.join().unwrap();
     }
 
     #[test]

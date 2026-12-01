@@ -540,6 +540,35 @@ pub(super) struct SharedFirefoxPage {
 }
 
 impl SharedFirefoxPage {
+    #[cfg(test)]
+    pub(super) fn test_fixture(port: u16, context: &str) -> Self {
+        let group = SharedFirefoxSession::new("test".into());
+        let lifecycle = Arc::new(PageControl {
+            control: ChromeProcessControl::default(),
+            retiring: Arc::new(false.into()),
+            released: Arc::new(false.into()),
+            stops: Arc::clone(&group.stops),
+            cleanup: Arc::new(Mutex::new(PageCleanup {
+                endpoint: String::new(),
+                context: context.into(),
+                registrations: Vec::new(),
+                retry_after: Instant::now(),
+            })),
+            closing: false.into(),
+            cleanup_done: Arc::new(true.into()),
+            retry_running: Arc::new(false.into()),
+        });
+        Self {
+            group,
+            lifecycle,
+            http: HttpClient::new(([127, 0, 0, 1], port).into()).expect("client"),
+            context: context.into(),
+            session_id: "session".into(),
+            contexts: std::collections::HashSet::from([context.into()]),
+            native_flag_cleared: false,
+        }
+    }
+
     pub(super) fn accepts_event(&mut self, event: &Value) -> bool {
         let method = event.get("method").and_then(Value::as_str).unwrap_or_default();
         let params = event.get("params").unwrap_or(&Value::Null);

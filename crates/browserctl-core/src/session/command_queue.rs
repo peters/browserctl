@@ -116,6 +116,7 @@ fn coalesce_tail(commands: &mut VecDeque<BrowserCommand>, incoming: &BrowserComm
         return false;
     };
     if matches!(incoming, BrowserCommand::SetViewport { .. }) && matches!(last, BrowserCommand::SetViewport { .. })
+        || matches!(incoming, BrowserCommand::SetZoom { .. }) && matches!(last, BrowserCommand::SetZoom { .. })
         || matches!(incoming, BrowserCommand::Input(crate::BrowserInput::MouseMove { .. }))
             && matches!(last, BrowserCommand::Input(crate::BrowserInput::MouseMove { .. }))
     {
@@ -218,6 +219,7 @@ fn is_discardable(command: &BrowserCommand) -> bool {
     matches!(
         command,
         BrowserCommand::SetViewport { .. }
+            | BrowserCommand::SetZoom { .. }
             | BrowserCommand::Input(
                 crate::BrowserInput::MouseMove { .. }
                     | crate::BrowserInput::Wheel { .. }
@@ -267,9 +269,11 @@ mod tests {
         };
         assert!(sender.send(move_command(1.0)));
         assert!(sender.send(move_command(3.0)));
+        assert!(sender.send(BrowserCommand::SetZoom { percent: 125 }));
+        assert!(sender.send(BrowserCommand::SetZoom { percent: 150 }));
 
         let batch = receiver.drain(10);
-        assert_eq!(batch.commands.len(), 2);
+        assert_eq!(batch.commands.len(), 3);
         assert!(matches!(
             batch.commands[0],
             BrowserCommand::SetViewport {
@@ -281,7 +285,8 @@ mod tests {
             batch.commands[1],
             BrowserCommand::Input(BrowserInput::MouseMove { x: 3.0, .. })
         ));
-        assert_eq!(frame_slot.metrics().commands_coalesced, 2);
+        assert!(matches!(batch.commands[2], BrowserCommand::SetZoom { percent: 150 }));
+        assert_eq!(frame_slot.metrics().commands_coalesced, 3);
     }
 
     #[test]

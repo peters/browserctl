@@ -14,8 +14,7 @@ use super::{BrowserEventSender, DriverState, VIEWPORT_CAPTURE_DELAY};
 
 pub(crate) const MEASURE_VIEWPORT: &str = "[window.innerWidth, window.innerHeight]";
 
-/// Page zoom of a fresh session, in percent.
-pub(crate) const DEFAULT_ZOOM_PERCENT: u32 = 100;
+pub(crate) use crate::DEFAULT_ZOOM_PERCENT;
 
 /// Largest CSS viewport axis a zoomed-out page gets, the `browser_resize`
 /// limit; a 25 percent zoom of a large panel would otherwise ask the engine
@@ -98,6 +97,20 @@ impl ViewportPolicy {
 
     pub(crate) fn commit(&mut self, change: ViewportChange) {
         *self = self.with(change);
+    }
+
+    pub(crate) const fn zoom_percent(self) -> u32 {
+        self.zoom_percent
+    }
+
+    pub(crate) const fn has_explicit(self) -> bool {
+        self.explicit.is_some()
+    }
+
+    pub(crate) fn publish_to(self, frame_slot: &FrameSlot) {
+        frame_slot.set_viewport_override(self.frame_override());
+        frame_slot.set_zoom_percent(self.zoom_percent);
+        frame_slot.set_has_explicit_viewport(self.explicit.is_some());
     }
 }
 
@@ -337,7 +350,7 @@ impl DriverState {
             result.map_err(|error| BrowserControlFailure::new("viewport_failed", error.to_string()))?;
             pending.measured_epoch = None;
             self.viewport_policy.commit(pending.change);
-            frame_slot.set_viewport_override(self.viewport_policy.frame_override());
+            self.viewport_policy.publish_to(frame_slot);
             self.commit_viewport(width, height, event_tx);
             self.semantic.invalidate();
             self.pending_viewport_capture_at = Some(Instant::now() + VIEWPORT_CAPTURE_DELAY);

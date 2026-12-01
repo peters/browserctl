@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 const MAX_TEACH_FINGERPRINTS: usize = 32;
 
@@ -135,10 +135,12 @@ pub struct FrameSlotInner {
 }
 
 /// Lock-guarded handoff of the newest decoded frame.
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Debug)]
 pub struct FrameSlot {
     file_chooser: crate::FileChooserHandle,
     viewport_override: Arc<std::sync::Mutex<Option<[u32; 2]>>>,
+    zoom_percent: Arc<AtomicU32>,
+    has_explicit_viewport: Arc<AtomicBool>,
     inner: Arc<std::sync::Mutex<FrameSlotInner>>,
     notification_pending: Arc<AtomicBool>,
     metrics: Arc<FrameMetricCounters>,
@@ -147,6 +149,25 @@ pub struct FrameSlot {
     teach_generation: Arc<AtomicU64>,
     teach_observations: Arc<std::sync::Mutex<VecDeque<TeachObservation>>>,
     passkey_pending: Arc<AtomicBool>,
+}
+
+impl Default for FrameSlot {
+    fn default() -> Self {
+        Self {
+            file_chooser: crate::FileChooserHandle::default(),
+            viewport_override: Arc::default(),
+            zoom_percent: Arc::new(AtomicU32::new(crate::DEFAULT_ZOOM_PERCENT)),
+            has_explicit_viewport: Arc::new(AtomicBool::new(false)),
+            inner: Arc::default(),
+            notification_pending: Arc::default(),
+            metrics: Arc::default(),
+            active_backend: Arc::default(),
+            teach_active: Arc::default(),
+            teach_generation: Arc::default(),
+            teach_observations: Arc::default(),
+            passkey_pending: Arc::default(),
+        }
+    }
 }
 
 /// One Teach capture, including failures so the recorder stays aligned.
@@ -577,8 +598,43 @@ impl FrameSlot {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = viewport;
     }
 
+    /// Current page zoom in percent (`100` when unscaled).
+    #[must_use]
+    pub fn zoom_percent(&self) -> u32 {
+        self.zoom_percent.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_zoom_percent(&self, percent: u32) {
+        self.zoom_percent.store(percent, Ordering::Release);
+    }
+
+    /// Whether an explicit `browser_resize` viewport pin is currently active,
+    /// separate from a `viewport_override` induced solely by page zoom.
+    #[must_use]
+    pub fn has_explicit_viewport(&self) -> bool {
+        self.has_explicit_viewport.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_has_explicit_viewport(&self, explicit: bool) {
+        self.has_explicit_viewport.store(explicit, Ordering::Release);
+    }
+
+    #[doc(hidden)]
+    pub fn set_viewport_state_for_test(
+        &self,
+        viewport_override: Option<[u32; 2]>,
+        zoom_percent: u32,
+        has_explicit: bool,
+    ) {
+        self.set_viewport_override(viewport_override);
+        self.set_zoom_percent(zoom_percent);
+        self.set_has_explicit_viewport(has_explicit);
+    }
+
     pub fn clear_backend_capabilities(&self) {
         self.set_viewport_override(None);
+        self.set_zoom_percent(crate::DEFAULT_ZOOM_PERCENT);
+        self.set_has_explicit_viewport(false);
         *self
             .active_backend
             .lock()
@@ -975,5 +1031,23 @@ mod tests {
             slot.take_teach_observation(),
             Some(TeachObservation::Captured(fingerprint)) if fingerprint.digest == "fresh"
         ));
+    }
+
+    #[test]
+    fn viewport_zoom_and_pin_flags_default_to_unscaled_and_reset_on_backend_clear() {
+        let slot = FrameSlot::default();
+        assert_eq!(slot.zoom_percent(), crate::DEFAULT_ZOOM_PERCENT);
+        assert!(!slot.has_explicit_viewport());
+        assert_eq!(slot.viewport_override(), None);
+
+        slot.set_viewport_state_for_test(Some([640, 400]), 200, true);
+        assert_eq!(slot.zoom_percent(), 200);
+        assert!(slot.has_explicit_viewport());
+        assert_eq!(slot.viewport_override(), Some([640, 400]));
+
+        slot.clear_backend_capabilities();
+        assert_eq!(slot.zoom_percent(), crate::DEFAULT_ZOOM_PERCENT);
+        assert!(!slot.has_explicit_viewport());
+        assert_eq!(slot.viewport_override(), None);
     }
 }

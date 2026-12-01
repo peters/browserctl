@@ -20,6 +20,7 @@ pub(crate) fn is_user_activity(command: &BrowserCommand) -> bool {
         BrowserCommand::Input(input) => is_activity(input),
         BrowserCommand::Orientation { .. }
         | BrowserCommand::SetViewport { .. }
+        | BrowserCommand::SetZoom { .. }
         | BrowserCommand::HandoffDone
         | BrowserCommand::Stop
         | BrowserCommand::Video { .. } => false,

@@ -23,6 +23,7 @@ pub const DEFAULT_PRESS_COUNT: u32 = 1;
 pub const MAX_PRESS_COUNT: u32 = 100;
 /// Page zoom bounds in percent, as browsers offer them.
 pub const MIN_ZOOM_PERCENT: u32 = 25;
+pub const DEFAULT_ZOOM_PERCENT: u32 = 100;
 pub const MAX_ZOOM_PERCENT: u32 = 500;
 /// Most host files one `set_files` action attaches.
 pub const MAX_ATTACHMENT_FILES: usize = 32;

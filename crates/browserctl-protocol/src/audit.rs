@@ -394,6 +394,9 @@ impl BrowserAuditAction {
                 width: *width,
                 height: *height,
             },
+            BrowserCommand::SetZoom { percent } => Self::Zoom {
+                percent: Some(*percent),
+            },
             BrowserCommand::Orientation { orientation, .. } => Self::Orientation {
                 orientation: *orientation,
             },
