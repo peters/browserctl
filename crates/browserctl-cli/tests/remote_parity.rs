@@ -279,7 +279,7 @@ const PARITY_ROWS: &[(&str, Parity, &str)] = &[
     (
         "browser_act",
         Parity::Partial,
-        "set_files stages one file up to 512 MiB; drop_files needs a local drag",
+        "a ref, a selector, a key, a scroll and a point click cross; set_files stages one file up to 512 MiB and drop_files needs a local drag",
     ),
     ("browser_audit", Parity::Yes, ""),
     ("browser_close", Parity::Yes, ""),
@@ -296,8 +296,8 @@ const PARITY_ROWS: &[(&str, Parity, &str)] = &[
     ),
     (
         "browser_duplicate",
-        Parity::No,
-        "a host page cannot duplicate yet (issue 1970)",
+        Parity::Partial,
+        "a host panel duplicates from Horizon onto the same host and profile; over the bridge the call states that its server has no Horizon host instance",
     ),
     ("browser_evaluate", Parity::Yes, ""),
     (

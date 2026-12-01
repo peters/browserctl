@@ -95,6 +95,7 @@ impl FileChooserHandle {
                 action,
                 crate::BrowserControlAction::Input { .. }
                     | crate::BrowserControlAction::Click { .. }
+                    | crate::BrowserControlAction::ClickPoint { .. }
                     | crate::BrowserControlAction::Fill { .. }
                     | crate::BrowserControlAction::Press { .. }
                     | crate::BrowserControlAction::Scroll { .. }
@@ -451,6 +452,11 @@ mod tests {
             crate::BrowserControlAction::Reload,
             crate::BrowserControlAction::Back,
             crate::BrowserControlAction::Forward,
+            crate::BrowserControlAction::ClickPoint {
+                x: 10.0,
+                y: 20.0,
+                count: 1,
+            },
         ] {
             assert!(handle.blocks(&action));
         }

@@ -28,6 +28,7 @@ mod navigation;
 mod network;
 mod page_scroll;
 mod paths;
+mod pointer;
 pub mod process;
 mod profile;
 pub mod provider_catalog;
@@ -61,9 +62,9 @@ pub use browserctl_protocol::{
     DEFAULT_WAIT_TIMEOUT_MILLIS, FrameDelivery, MAX_ATTACHMENT_FILES, MAX_CLICK_COUNT, MAX_NAVIGATION_TIMEOUT_MILLIS,
     MAX_PRESS_COUNT, MAX_QUERY_RESULTS, MAX_REMOTE_ATTACHMENT_BYTES, MAX_REMOTE_ATTACHMENT_REQUEST_BYTES,
     MAX_SNAPSHOT_NODES, MAX_VIDEO_COMPRESSION_LEVEL, MAX_VIDEO_FILE_BYTES, MAX_VIDEO_FPS, MAX_VIDEO_MAX_WIDTH,
-    MAX_VIDEO_QUALITY, MAX_WAIT_TIMEOUT_MILLIS, MAX_ZOOM_PERCENT, MIN_VIDEO_FILE_BYTES, MIN_VIDEO_FPS,
-    MIN_VIDEO_MAX_WIDTH, MIN_VIDEO_QUALITY, MIN_ZOOM_PERCENT, NavigationWait, SecretString,
-    normalize_navigation_target, zoomed_viewport,
+    MAX_VIDEO_QUALITY, MAX_VIEWPORT_AXIS, MAX_WAIT_TIMEOUT_MILLIS, MAX_ZOOM_PERCENT, MIN_VIDEO_FILE_BYTES,
+    MIN_VIDEO_FPS, MIN_VIDEO_MAX_WIDTH, MIN_VIDEO_QUALITY, MIN_VIEWPORT_AXIS, MIN_ZOOM_PERCENT, NavigationWait,
+    SecretString, clamp_viewport, normalize_navigation_target, zoomed_viewport,
 };
 pub use coordination::{
     BrowserCoordination, CoordinationOwnership, CoordinationSignals, CoordinationState, HandoffRequest,
