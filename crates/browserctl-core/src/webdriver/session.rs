@@ -553,6 +553,10 @@ impl Driver {
                 }
                 Ok(false)
             }
+            BrowserCommand::SetZoom { percent } => {
+                self.set_zoom(percent, events);
+                Ok(false)
+            }
             BrowserCommand::Input(input) => self.perform_input(input, events).map(|()| false),
             BrowserCommand::DropFiles { x, y, paths } => {
                 let result = self.drop_files(x, y, &paths, events);
@@ -628,13 +632,13 @@ impl Driver {
         let _ = event_tx.send(BrowserEvent::BackendReady(capabilities));
     }
 
-    fn set_viewport(&mut self, width: u32, height: u32, event_tx: &BrowserEventSender) {
+    pub(super) fn set_viewport(&mut self, width: u32, height: u32, event_tx: &BrowserEventSender) -> bool {
         self.advance_viewport_generation();
         if self.host.is_remote() {
             // A physical device is never resized because its panel was; the
             // panel maps the device's own viewport instead.
             self.frames.demand();
-            return;
+            return false;
         }
         let result = if self.firefox_bidi() {
             self.call_bidi(
@@ -661,8 +665,12 @@ impl Driver {
         };
         if let Err(error) = result {
             tracing::warn!("WebDriver viewport update failed: {error}");
-        } else if !self.retain_frame_during_navigation {
-            self.frames.demand();
+            false
+        } else {
+            if !self.retain_frame_during_navigation {
+                self.frames.demand();
+            }
+            true
         }
     }
 

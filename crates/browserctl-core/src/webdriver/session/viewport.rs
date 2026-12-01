@@ -127,18 +127,35 @@ impl Driver {
         }
     }
 
+    pub(super) fn set_zoom(&mut self, percent: u32, events: &BrowserEventSender) {
+        if self.host.is_remote() || !self.firefox_bidi() {
+            return;
+        }
+        let percent = percent.clamp(crate::MIN_ZOOM_PERCENT, crate::MAX_ZOOM_PERCENT);
+        self.finish_pending_resize("viewport_superseded", "a newer viewport change replaced this request");
+        self.viewport_policy
+            .commit(crate::session::viewport::ViewportChange::Zoom(Some(percent)));
+        self.panel_slot.set_zoom_percent(self.viewport_policy.zoom_percent());
+        self.panel_slot
+            .set_has_explicit_viewport(self.viewport_policy.has_explicit());
+        self.follow_host_viewport(events);
+    }
+
     /// Follow a panel resize. A zoomed page gets the panel size divided by
     /// the zoom. The frame override that the host letterboxes and maps input
     /// onto is published only after Firefox applied that viewport; a failed
     /// update is retried by the restoration tick.
     pub(super) fn follow_host_viewport(&mut self, events: &BrowserEventSender) {
         let Some(target) = self.viewport_policy.frame_override() else {
+            self.viewport_context = None;
             let [width, height] = self.viewport_policy.applied();
-            self.set_viewport(width, height, events);
+            if self.set_viewport(width, height, events) {
+                self.viewport_policy.publish_to(&self.panel_slot);
+            }
             return;
         };
         match self.apply_explicit_viewport(target, Duration::from_secs(1), events) {
-            Ok(()) => self.panel_slot.set_viewport_override(Some(target)),
+            Ok(()) => self.viewport_policy.publish_to(&self.panel_slot),
             Err(error) => {
                 self.viewport_context = None;
                 self.viewport_retry.failed();
@@ -158,7 +175,7 @@ impl Driver {
             return;
         }
         match self.apply_explicit_viewport(target, Duration::from_millis(100), events) {
-            Ok(()) => self.panel_slot.set_viewport_override(Some(target)),
+            Ok(()) => self.viewport_policy.publish_to(&self.panel_slot),
             Err(error) => {
                 self.viewport_retry.failed();
                 tracing::debug!("viewport restoration pending: {}", error.message);
@@ -229,8 +246,7 @@ impl Driver {
             }
             result?;
             self.viewport_policy.commit(pending.change);
-            self.panel_slot
-                .set_viewport_override(self.viewport_policy.frame_override());
+            self.viewport_policy.publish_to(&self.panel_slot);
             pending.bound_session = context;
             return Ok(None);
         }
@@ -721,5 +737,55 @@ pub(in crate::webdriver::session) mod tests {
         assert!(state.viewport_policy.follow_host([1000, 700]));
         drop(state);
         assert_eq!(worker.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn firefox_set_zoom_updates_frame_slot_without_stacking_and_clears_override_at_100() {
+        let remote_classic = Server::start(vec![]);
+        let (remote_link, remote_worker) = bidi_fixture(false, false);
+        let mut remote_state = fixture_driver(&remote_classic, remote_link);
+        remote_state.set_zoom(200, &events());
+        assert_eq!(remote_state.panel_slot.zoom_percent(), 100);
+        assert_eq!(remote_state.panel_slot.viewport_override(), None);
+        drop(remote_state);
+        assert!(remote_worker.join().unwrap().is_empty());
+
+        let classic = Server::start(vec![]);
+        let (link, worker) = bidi_fixture(false, false);
+        let mut state = fixture_driver(&classic, link);
+        state.host = DriverHost::Shared(super::super::super::shared::SharedFirefoxPage::test_fixture(
+            classic.port,
+            "first",
+        ));
+        assert!(state.viewport_policy.follow_host([1280, 800]));
+
+        state.set_zoom(200, &events());
+        assert_eq!(state.panel_slot.zoom_percent(), 200);
+        assert!(!state.panel_slot.has_explicit_viewport());
+        assert_eq!(state.panel_slot.viewport_override(), Some([640, 400]));
+
+        let mcp_zoom = AgentAction {
+            action_id: "zoom-200".into(),
+            actor: "agent".into(),
+            requested_at_millis: crate::navigation::now_millis(),
+            action: crate::BrowserControlAction::Zoom {
+                percent: Some(200),
+                timeout_millis: 2_000,
+            },
+        };
+        let pending = crate::session::viewport::PendingResize::new(&mcp_zoom, state.viewport_policy).unwrap();
+        assert_eq!(pending.target, [640, 400]);
+
+        state.set_zoom(100, &events());
+        assert_eq!(state.panel_slot.zoom_percent(), 100);
+        assert!(!state.panel_slot.has_explicit_viewport());
+        assert_eq!(state.panel_slot.viewport_override(), None);
+        assert_eq!(state.viewport_context, None);
+
+        drop(state);
+        let commands = worker.join().unwrap();
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands[0]["params"]["viewport"], json!({"width":640,"height":400}));
+        assert_eq!(commands[1]["params"]["viewport"], json!({"width":1280,"height":800}));
     }
 }
