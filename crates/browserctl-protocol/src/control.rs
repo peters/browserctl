@@ -39,6 +39,10 @@ pub const DEFAULT_NAVIGATION_TIMEOUT_MILLIS: u64 = 15_000;
 pub const MAX_WAIT_TIMEOUT_MILLIS: u64 = 60_000;
 /// Selector wait applied when the action does not carry its own bound.
 pub const DEFAULT_WAIT_TIMEOUT_MILLIS: u64 = 10_000;
+/// Narrowest one axis of a page content viewport, in CSS pixels.
+pub const MIN_VIEWPORT_AXIS: u32 = 320;
+/// Widest one axis of a page content viewport, in CSS pixels.
+pub const MAX_VIEWPORT_AXIS: u32 = 8_000;
 
 /// How far a navigation action waits before it reports its outcome.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -156,6 +160,17 @@ pub enum BrowserControlAction {
     Click {
         target: BrowserTarget,
         /// Number of consecutive clicks dispatched as one semantic action.
+        #[serde(default = "default_click_count")]
+        count: u32,
+    },
+    /// Click one point of the page, in CSS pixels, through the backend input
+    /// path: one trusted press and release for each click. A point outside the
+    /// page viewport, and a point that is not a finite non-negative number, is
+    /// refused, so no caller aims at the chrome of the browser or at another
+    /// panel.
+    ClickPoint {
+        x: f64,
+        y: f64,
         #[serde(default = "default_click_count")]
         count: u32,
     },
@@ -352,6 +367,10 @@ impl BrowserControlAction {
                 password,
                 origin,
             } => validate_http_auth(*operation, username.as_deref(), password.as_ref(), origin.as_deref()),
+            Self::ClickPoint { x, y, count } => {
+                validate_click_point(*x, *y)?;
+                validate_click_count(*count)
+            }
             Self::Reload | Self::Back | Self::Forward | Self::Downloads => Ok(()),
         }
     }
@@ -380,6 +399,7 @@ impl BrowserControlAction {
             | Self::Network { .. }
             | Self::Video { .. }
             | Self::HttpAuth { .. }
+            | Self::ClickPoint { .. }
             | Self::Downloads => None,
         }
     }
@@ -395,13 +415,20 @@ pub struct AgentAction {
 }
 
 fn validate_resize(viewport: Option<[u32; 2]>, timeout_millis: u64) -> Result<(), &'static str> {
-    if viewport.is_some_and(|size| size.into_iter().any(|axis| !(320..=8000).contains(&axis))) {
+    if viewport.is_some_and(|size| clamp_viewport(size) != size) {
         return Err("viewport axes must be between 320 and 8000 CSS pixels");
     }
     if !(1..=60_000).contains(&timeout_millis) {
         return Err("resize timeout must be between 1 and 60000 ms");
     }
     Ok(())
+}
+
+/// `size` with each axis held to [`MIN_VIEWPORT_AXIS`]`..=`[`MAX_VIEWPORT_AXIS`],
+/// the range that a resize accepts.
+#[must_use]
+pub fn clamp_viewport(size: [u32; 2]) -> [u32; 2] {
+    size.map(|axis| axis.clamp(MIN_VIEWPORT_AXIS, MAX_VIEWPORT_AXIS))
 }
 
 /// The CSS viewport of an unzoomed `size` at `percent` page zoom: each axis
@@ -664,6 +691,14 @@ fn validate_point(x: f64, y: f64) -> Result<(), &'static str> {
     Ok(())
 }
 
+fn validate_click_point(x: f64, y: f64) -> Result<(), &'static str> {
+    validate_point(x, y)?;
+    if x < 0.0 || y < 0.0 {
+        return Err("a click point must be a finite, non-negative number of CSS pixels");
+    }
+    Ok(())
+}
+
 fn validate_buttons(buttons: u32) -> Result<(), &'static str> {
     if buttons & !0b111 == 0 {
         Ok(())
@@ -770,6 +805,71 @@ mod tests {
             timeout_millis: 0,
         };
         assert!(late.validate().is_err());
+    }
+
+    #[test]
+    fn resize_actions_bound_each_viewport_axis_to_the_range_of_the_contract() {
+        let resize = |viewport: Option<[u32; 2]>| BrowserControlAction::Resize {
+            viewport,
+            timeout_millis: 1_000,
+        };
+        for (viewport, valid) in [
+            (None, true),
+            (Some([MIN_VIEWPORT_AXIS - 1, 600]), false),
+            (Some([MIN_VIEWPORT_AXIS, MIN_VIEWPORT_AXIS]), true),
+            (Some([900, 600]), true),
+            (Some([MAX_VIEWPORT_AXIS, MAX_VIEWPORT_AXIS]), true),
+            (Some([MAX_VIEWPORT_AXIS + 1, 600]), false),
+        ] {
+            assert_eq!(resize(viewport).validate().is_ok(), valid, "{viewport:?}");
+        }
+        assert_eq!(
+            clamp_viewport([177, 110]),
+            [MIN_VIEWPORT_AXIS, MIN_VIEWPORT_AXIS],
+            "an area below the range asks for the narrowest axis"
+        );
+        assert_eq!(
+            clamp_viewport([900, 600]),
+            [900, 600],
+            "an area inside the range is unchanged"
+        );
+        assert_eq!(
+            clamp_viewport([12_000, 9_000]),
+            [MAX_VIEWPORT_AXIS, MAX_VIEWPORT_AXIS],
+            "an area above the range asks for the widest axis"
+        );
+    }
+
+    #[test]
+    fn click_point_actions_bound_coordinates_and_click_count() {
+        let decoded: BrowserControlAction = serde_json::from_value(serde_json::json!({
+            "type": "click_point",
+            "x": 120.5,
+            "y": 240.0,
+        }))
+        .expect("click_point");
+        assert_eq!(
+            decoded,
+            BrowserControlAction::ClickPoint {
+                x: 120.5,
+                y: 240.0,
+                count: DEFAULT_CLICK_COUNT,
+            }
+        );
+        assert!(decoded.to_command().is_none(), "click_point is a semantic action");
+        for (x, y, count, valid) in [
+            (0.0, 0.0, 1, true),
+            (120.5, 240.0, MAX_CLICK_COUNT, true),
+            (-1.0, 10.0, 1, false),
+            (10.0, -0.5, 1, false),
+            (f64::NAN, 10.0, 1, false),
+            (10.0, f64::INFINITY, 1, false),
+            (10.0, 10.0, 0, false),
+            (10.0, 10.0, MAX_CLICK_COUNT + 1, false),
+        ] {
+            let action = BrowserControlAction::ClickPoint { x, y, count };
+            assert_eq!(action.validate().is_ok(), valid, "{action:?}");
+        }
     }
 
     #[test]
