@@ -21,6 +21,9 @@ pub struct CoordinationState {
     /// Configured remote target name when the session runs at a remote grid;
     /// `None` for a local browser. Never a provider endpoint or credential.
     pub remote_target: Option<String>,
+    /// The name of the network route of a local session, when its host gave
+    /// its egress one; `None` for a direct session. Never the proxy address.
+    pub route: Option<String>,
     /// The allocated remote device as the provider's evidence describes it
     /// (model, OS version, hardware evidence); `None` for a local browser.
     pub remote_device: Option<String>,

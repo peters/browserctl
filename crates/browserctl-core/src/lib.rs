@@ -140,11 +140,25 @@ pub struct BrowserConfig {
     pub safaridriver_command: Option<String>,
     /// Backend-specific extra process arguments.
     pub extra_args: Vec<String>,
-    /// The proxy that this session sends its traffic through, when a profile
-    /// host named one. A Chromium session starts with the matching switch, and a
-    /// Firefox profile states its proxy in `firefox_prefs` instead.
+    /// The proxy that this session sends its traffic through, when a host
+    /// named one. A Chromium session starts with the matching switches, and a
+    /// local Firefox session with the matching preferences. Safari and remote
+    /// sessions refuse an egress.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress: Option<Egress>,
+    /// The name that the host gave the egress of this session, for example a
+    /// configured network route. The panel manifest shows this name to agents,
+    /// never the proxy address. Requires `egress`. Not saved: the host sets it
+    /// for each session.
+    #[serde(skip)]
+    pub egress_route: Option<String>,
+    /// The host decides the egress of every session of this profile. A Firefox
+    /// session without an egress then states the direct proxy preferences, so
+    /// a profile that an earlier session ran behind a proxy goes direct again.
+    /// Leave this false when the profile states its own proxy preferences, as
+    /// a profile host does with `firefox_prefs`. Not saved.
+    #[serde(skip)]
+    pub egress_managed: bool,
     /// Chromium CDP screencast JPEG quality (1-100).
     pub quality: u32,
     /// Chromium CDP screencast sampling interval (`1` publishes every frame).
@@ -192,6 +206,8 @@ impl Default for BrowserConfig {
             safaridriver_command: None,
             extra_args: Vec::new(),
             egress: None,
+            egress_route: None,
+            egress_managed: false,
             quality: 60,
             every_nth_frame: 1,
             profile_root: None,
@@ -211,21 +227,26 @@ impl BrowserConfig {
     /// The session names a proxy that its backend, its remote target or one of its
     /// own arguments would send the pages around.
     pub fn check_egress(&self) -> std::io::Result<()> {
-        if self.egress.is_none() {
-            return Ok(());
-        }
         let refuse = |message: String| Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, message));
-        if !self.remote.is_empty() {
-            return refuse(
-                "an egress record applies to a local chromium session; a remote target states its egress at its provider"
-                    .into(),
-            );
-        }
-        if self.backend != BackendKind::ChromiumCdp {
-            return refuse(format!(
-                "an egress record applies to a chromium session, and this session uses {backend:?}",
-                backend = self.backend
-            ));
+        let Some(egress) = &self.egress else {
+            if self.egress_route.is_some() {
+                return refuse("an egress route name requires an egress record".into());
+            }
+            return Ok(());
+        };
+        // The catalog of remote targets in `remote` does not start a remote
+        // session; a session that runs at a target refuses an egress when it
+        // starts, because only the session knows its remote request.
+        match self.backend {
+            BackendKind::ChromiumCdp => {}
+            BackendKind::FirefoxBidi if egress.applies_to_firefox() => {}
+            BackendKind::FirefoxBidi => return refuse(EgressError::FirefoxScheme.to_string()),
+            BackendKind::SafariWebDriver => {
+                return refuse(format!(
+                    "an egress record applies to a local chromium or firefox session, and this session uses {backend:?}",
+                    backend = self.backend
+                ));
+            }
         }
         match self
             .extra_args

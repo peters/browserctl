@@ -56,6 +56,7 @@ mod tests {
             backend,
             target: target.map(str::to_string),
             orientation: None,
+            route: None,
             visible: true,
         }
     }

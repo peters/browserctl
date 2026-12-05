@@ -1158,6 +1158,52 @@ mod tests {
     }
 
     #[test]
+    fn a_firefox_session_starts_behind_its_egress_and_a_direct_one_resets_it() {
+        let Some(profile_root) = tempfile::tempdir().ok() else {
+            panic!("temporary profile root should be available");
+        };
+        let direct = BrowserConfig {
+            backend: BackendKind::FirefoxBidi,
+            profile_root: Some(profile_root.path().to_path_buf()),
+            downloads_root: Some(profile_root.path().join("downloads")),
+            ..BrowserConfig::default()
+        };
+        let routed = BrowserConfig {
+            egress: Some(crate::Egress::parse("socks5://127.0.0.1:1080").unwrap()),
+            ..direct.clone()
+        };
+        let capabilities = new_session_capabilities(&routed, "panel", true, true).unwrap_or_default();
+        let prefs = &capabilities["moz:firefoxOptions"]["prefs"];
+        assert_eq!(prefs["network.proxy.type"], 1);
+        assert_eq!(prefs["network.proxy.socks"], "127.0.0.1");
+        assert_eq!(prefs["network.proxy.socks_port"], 1080);
+        assert_eq!(prefs["network.proxy.socks_remote_dns"], true);
+        assert_eq!(prefs["ui.useOverlayScrollbars"], 0);
+
+        // A profile that states its own proxy preferences keeps them.
+        let capabilities = new_session_capabilities(&direct, "panel", true, true).unwrap_or_default();
+        assert!(
+            capabilities["moz:firefoxOptions"]["prefs"]
+                .get("network.proxy.type")
+                .is_none()
+        );
+        let managed = BrowserConfig {
+            egress_managed: true,
+            ..direct.clone()
+        };
+        let capabilities = new_session_capabilities(&managed, "panel", true, true).unwrap_or_default();
+        let prefs = &capabilities["moz:firefoxOptions"]["prefs"];
+        assert_eq!(prefs["network.proxy.type"], 5);
+        assert_eq!(prefs["network.proxy.socks"], "");
+
+        let tls = BrowserConfig {
+            egress: Some(crate::Egress::parse("https://proxy.example:8443").unwrap()),
+            ..direct
+        };
+        assert!(new_session_capabilities(&tls, "panel", true, true).is_err());
+    }
+
+    #[test]
     fn firefox_screenshot_session_keeps_scrollbars_visible() {
         let Some(profile_root) = tempfile::tempdir().ok() else {
             panic!("temporary profile root should be available");

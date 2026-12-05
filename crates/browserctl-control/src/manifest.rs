@@ -65,7 +65,7 @@ pub use create::{
     BrowserCreateAuditStatus, BrowserCreateOutcome, BrowserCreateRequest, BrowserCreateResult, CreateAdmission,
     CreateNavigation, PendingCreate, RemoteCreateParameters, admit_create, claim_create_request,
     complete_create_request, enqueue_create, enqueue_create_oriented, enqueue_duplicate, list_create_requests,
-    record_create_status, take_create_result,
+    record_create_status, take_create_result, valid_route_name,
 };
 pub use result::{action_result_path_for_root, default_action_result_path, take_action_result};
 pub use visibility::{
@@ -134,6 +134,11 @@ pub struct BrowserManifest {
     /// Never an endpoint or a credential; agents see the name only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_target: Option<String>,
+    /// Configured network route name of a local session that goes out
+    /// through a proxy; absent for a direct session and on older hosts.
+    /// Never the proxy address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
     /// The allocated remote device as the provider's own evidence describes
     /// it (model, OS version, hardware evidence), verified against the
     /// target before the panel became ready. Absent for a local browser.
@@ -746,6 +751,7 @@ impl browserctl_core::BrowserCoordination for ManifestCoordination {
             manifest.backend = state.backend;
             manifest.automation_disclosure = state.automation_disclosure;
             manifest.remote_target.clone_from(&state.remote_target);
+            manifest.route.clone_from(&state.route);
             manifest.remote_device.clone_from(&state.remote_device);
             manifest.remote_file_upload = state.remote_file_upload;
             manifest.remote_orientation = state.remote_orientation;
@@ -768,6 +774,7 @@ impl browserctl_core::BrowserCoordination for ManifestCoordination {
             manifest.backend = state.backend;
             manifest.automation_disclosure = state.automation_disclosure;
             manifest.remote_target.clone_from(&state.remote_target);
+            manifest.route.clone_from(&state.route);
             manifest.remote_device.clone_from(&state.remote_device);
             manifest.remote_file_upload = state.remote_file_upload;
             manifest.remote_orientation = state.remote_orientation;
@@ -1001,6 +1008,7 @@ mod tests {
             backend: browserctl_core::BackendKind::ChromiumCdp,
             automation_disclosure: browserctl_core::AutomationDisclosureStatus::default(),
             remote_target: None,
+            route: None,
             remote_device: None,
             remote_file_upload: false,
             remote_orientation: None,

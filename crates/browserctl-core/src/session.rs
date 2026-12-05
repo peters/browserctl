@@ -292,11 +292,23 @@ pub fn start_shared_session(
     start_session_with_group(config, Some(group))
 }
 
+/// A remote target states its egress at its provider, so a session that runs
+/// there cannot also carry a local egress record.
+fn refuse_remote_egress(config: &BrowserSessionConfig) -> Result<(), crate::BrowserError> {
+    if config.remote.is_some() && config.browser.egress.is_some() {
+        return Err(crate::BrowserError::LaunchConfig(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "an egress record applies to a local chromium or firefox session; a remote target states its egress at its provider",
+        )));
+    }
+    Ok(())
+}
+
 fn start_session_with_group(
-    config: BrowserSessionConfig,
+    mut config: BrowserSessionConfig,
     group: Option<SharedSessionGroup>,
 ) -> Result<BrowserSession, crate::BrowserError> {
-    let mut config = config;
+    refuse_remote_egress(&config)?;
     config.browser = config
         .browser
         .resolved_for_launch()

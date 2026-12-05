@@ -243,6 +243,9 @@ fn a_create_names_one_profile_of_the_host_file_and_no_remote_target() {
     let mut engine = request(Some("mail"));
     engine.backend = Some(BackendKind::FirefoxBidi);
     assert_eq!(refused(&engine, 0), Some("unsupported_backend"));
+    let mut routed = request(Some("mail"));
+    routed.route = Some("home".into());
+    assert_eq!(refused(&routed, 0), Some("unsupported_backend"));
     let mut outsider = request(Some("mail"));
     outsider.actor = "horizon-mcp:42".into();
     assert_eq!(refused(&outsider, 0), Some("browser_start_failed"));

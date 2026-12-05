@@ -46,6 +46,12 @@ pub struct BrowserCreateRequest {
     pub target: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orientation: Option<browserctl_core::remote::RemoteOrientation>,
+    /// Configured network route name for a local session. Provider-neutral:
+    /// the host resolves it to a proxy; agents never see the address. A
+    /// routed request waits in its own queue, so a host that does not read
+    /// routes never claims it and opens a direct panel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duplicate_from: Option<String>,
     #[serde(default = "default_visible")]
@@ -69,6 +75,7 @@ impl BrowserCreateRequest {
             backend: None,
             target: None,
             orientation: None,
+            route: None,
             duplicate_from: None,
             visible: true,
             requested_at_millis: 0,
@@ -218,6 +225,45 @@ fn validate_target(target: Option<&str>, backend: Option<BackendKind>) -> std::i
     Ok(())
 }
 
+/// Route names follow the configuration's identifier grammar. A route sends a
+/// local browser through a proxy, so it cannot be combined with a remote target
+/// (whose provider states its own egress) or with Safari (which reads the
+/// proxy of the system).
+fn validate_route(route: Option<&str>, target: Option<&str>, backend: Option<BackendKind>) -> std::io::Result<()> {
+    let Some(route) = route else {
+        return Ok(());
+    };
+    if !valid_route_name(route) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "route names use lowercase letters, digits, '.', '_' and '-' (at most 64 characters)",
+        ));
+    }
+    if target.is_some() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "a remote target states its egress at its provider; do not combine route with target",
+        ));
+    }
+    if backend == Some(BackendKind::SafariWebDriver) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "a route applies to a local chromium or firefox panel; Safari uses the proxy of the system",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `name` is a well-formed network route name.
+#[must_use]
+pub fn valid_route_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
 fn enqueue_at(
     root: &Path,
     identity: AgentIdentity<'_>,
@@ -235,6 +281,7 @@ fn enqueue_at(
             backend,
             target,
             orientation: None,
+            route: None,
             visible,
             duplicate_from: None,
         },
@@ -258,6 +305,7 @@ pub fn enqueue_create_oriented(
             backend: parameters.backend,
             target: parameters.target,
             orientation: parameters.orientation,
+            route: parameters.route,
             visible: parameters.visible,
             duplicate_from: None,
         },
@@ -270,6 +318,8 @@ pub struct RemoteCreateParameters {
     pub backend: Option<BackendKind>,
     pub target: Option<String>,
     pub orientation: Option<browserctl_core::remote::RemoteOrientation>,
+    /// Configured network route name for a local session.
+    pub route: Option<String>,
     pub visible: bool,
 }
 
@@ -278,6 +328,7 @@ struct CreateParameters {
     backend: Option<BackendKind>,
     target: Option<String>,
     orientation: Option<browserctl_core::remote::RemoteOrientation>,
+    route: Option<String>,
     visible: bool,
     duplicate_from: Option<String>,
 }
@@ -300,6 +351,7 @@ pub fn enqueue_duplicate(
             backend: None,
             target: None,
             orientation: None,
+            route: None,
             visible,
             duplicate_from: Some(panel_id.to_string()),
         },
@@ -318,12 +370,14 @@ fn enqueue_operation_at(
         backend,
         target,
         orientation,
+        route,
         visible,
         duplicate_from,
     } = parameters;
     let actor = identity.actor;
     super::agent::validate_actor(actor)?;
     validate_target(target.as_deref(), backend)?;
+    validate_route(route.as_deref(), target.as_deref(), backend)?;
     if orientation.is_some() && target.is_none() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -361,6 +415,8 @@ fn enqueue_operation_at(
         format!("duplicate-{}", new_action_id())
     } else if orientation.is_some() || target.is_some() {
         format!("oriented-{}", new_action_id())
+    } else if route.is_some() {
+        format!("routed-{}", new_action_id())
     } else {
         new_action_id()
     };
@@ -387,6 +443,7 @@ fn enqueue_operation_at(
         backend,
         target,
         orientation,
+        route,
         duplicate_from,
         visible,
         requested_at_millis,
@@ -406,6 +463,7 @@ pub fn list_create_requests() -> std::io::Result<Vec<BrowserCreateRequest>> {
     let mut requests = list_at(paths.root())?;
     requests.extend(list_at(&paths.root().join("shared-pages"))?);
     requests.extend(list_at(&paths.root().join("oriented-sessions"))?);
+    requests.extend(list_at(&paths.root().join("routed-sessions"))?);
     requests.sort_by_key(|request| request.requested_at_millis);
     Ok(requests)
 }
@@ -634,6 +692,8 @@ fn operation_root(root: &Path, request_id: &str) -> PathBuf {
         root.join("shared-pages")
     } else if request_id.starts_with("oriented-") {
         root.join("oriented-sessions")
+    } else if request_id.starts_with("routed-") {
+        root.join("routed-sessions")
     } else {
         root.to_path_buf()
     }
@@ -692,6 +752,7 @@ mod tests {
             backend: None,
             target,
             orientation: Some(browserctl_core::remote::RemoteOrientation::Landscape),
+            route: None,
             visible: true,
             duplicate_from: None,
         };
@@ -722,6 +783,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_routed_create_is_invisible_to_hosts_that_do_not_read_routes() {
+        let temp = tempfile::tempdir().unwrap();
+        let identity = super::AgentIdentity::new("horizon:agent", Some("host"));
+        let parameters = |route: &str, backend, target: Option<&str>| super::CreateParameters {
+            url: None,
+            backend,
+            target: target.map(str::to_string),
+            orientation: None,
+            route: Some(route.to_string()),
+            visible: true,
+            duplicate_from: None,
+        };
+        let timeout = std::time::Duration::from_secs(30);
+        let id =
+            super::enqueue_operation_at(temp.path(), identity, parameters("fintermac", None, None), timeout).unwrap();
+        assert!(id.starts_with("routed-"));
+        assert!(
+            super::list_at(temp.path()).unwrap().is_empty(),
+            "a host that does not read routes must not open a direct panel"
+        );
+        let queued = super::list_at(&super::operation_root(temp.path(), &id)).unwrap();
+        assert_eq!(queued[0].route.as_deref(), Some("fintermac"));
+        for refused in [
+            parameters("Fintermac", None, None),
+            parameters("fintermac", Some(browserctl_core::BackendKind::SafariWebDriver), None),
+            parameters("fintermac", None, Some("tablet")),
+        ] {
+            assert!(super::enqueue_operation_at(temp.path(), identity, refused, timeout).is_err());
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -739,6 +832,7 @@ mod tests {
                 backend: None,
                 target: None,
                 orientation: None,
+                route: None,
                 visible: true,
                 duplicate_from: Some("source".into()),
             },
