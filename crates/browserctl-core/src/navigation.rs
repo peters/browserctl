@@ -453,7 +453,12 @@ pub(crate) fn egress_failure(
     let bound = crate::egress::MAX_PROBE.min(remaining);
     match egress.probe(bound) {
         Ok(()) => None,
-        Err(reason) => egress_refusal(&egress.proxy, bound, reason),
+        // A named route keeps its proxy address from the agent that reads the
+        // answer; the host knows the address behind the name.
+        Err(reason) => match config.browser.egress_route.as_deref() {
+            Some(route) => egress_refusal(&format!("of route `{route}`"), bound, reason),
+            None => egress_refusal(&egress.proxy, bound, reason),
+        },
     }
 }
 
@@ -545,6 +550,20 @@ mod egress_tests {
             video: std::sync::Arc::new(crate::VideoCaptureHandle::default()),
             remote: None,
         }
+    }
+
+    #[test]
+    fn a_named_route_reports_its_name_and_not_its_address() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let mut config = session();
+        config.browser.egress = Some(crate::Egress::parse(&format!("socks5://127.0.0.1:{port}")).unwrap());
+        config.browser.egress_route = Some("home".into());
+        let failure = egress_failure(&config, crate::egress::MAX_PROBE).expect("refused");
+        assert_eq!(failure.code, "egress_unreachable");
+        assert!(failure.message.contains("route `home`"), "{}", failure.message);
+        assert!(!failure.message.contains("127.0.0.1"), "{}", failure.message);
     }
 
     #[test]
