@@ -85,6 +85,21 @@ shell commands, files, or other MCP servers.
   device may still be held; check the provider before creating again). Such a panel reports `remote_target`,
   `remote_device` (model, OS version, hardware evidence), classic
   `WebDriver` and no network capture.
+- `browser_create` with `route: <name>` opens a local Chromium or Firefox
+  panel whose traffic goes out through the proxy of a configured network
+  route (Horizon's `browser_routes`) from the first request. The agent names
+  the route only; the host resolves the proxy, and `browser_list` and
+  `browser_panel` report the name as `route`, never the address. A panel
+  without `route` is direct. A SOCKS5 route also resolves page host names at
+  the proxy; Chromium starts with `--proxy-server` and a WebRTC policy that
+  sends no UDP around the proxy, and Firefox with the matching manual proxy
+  preferences (`socks_remote_dns` on, an `https://` proxy is refused). The
+  name follows the identifier grammar (lowercase letters, digits, `.`, `_`,
+  `-`; `invalid_route` otherwise); a route with `target` or with
+  `backend: safari` is refused as `unsupported_backend`, and the host refuses
+  an unknown name as `unknown_route`. A routed request waits in its own
+  queue, so a host that does not read routes never opens it as a direct
+  panel; the create then times out instead.
 - `browser_screenshot` captures the latest decoded viewport frame of a ready
   browser panel, and `device_panel` with `operation: screenshot` captures the
   full source desktop of a connected native VNC viewer. The camera icon on a

@@ -249,6 +249,12 @@ impl RemoteHost {
                 "a standalone host does not duplicate remote sessions",
             );
         }
+        if request.route.is_some() {
+            return fail(
+                "unsupported_backend",
+                "a remote target states its egress at its provider; a standalone host takes no route",
+            );
+        }
         let Some(target) = request.target.as_deref() else {
             return fail(
                 "target_required",

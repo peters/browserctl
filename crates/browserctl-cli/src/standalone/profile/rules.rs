@@ -80,10 +80,10 @@ pub fn admit<'a>(
         };
         name.as_str()
     };
-    if request.orientation.is_some() || request.backend.is_some() {
+    if request.orientation.is_some() || request.backend.is_some() || request.route.is_some() {
         return Err(refuse(
             "unsupported_backend",
-            "a profile selects its engine; a page takes no backend and no orientation",
+            "a profile selects its engine and its egress; a page takes no backend, no orientation and no route",
         ));
     }
     if mine >= MAX_ACTOR_PAGES {

@@ -190,6 +190,14 @@ pub(crate) enum ControlError {
     RemoteAttachmentUnsupported,
     #[error("browser drop_files failed (unsupported_backend): file drops require local Chromium or Firefox")]
     FileDropUnsupported,
+    #[error(
+        "browser_create failed (invalid_route): route names use lowercase letters, digits, '.', '_' and '-' (at most 64 characters); call browser_route list for the configured names"
+    )]
+    InvalidRoute,
+    #[error(
+        "browser_create failed (unsupported_backend): a route applies to a local chromium or firefox panel; a remote target states its egress at its provider and Safari uses the proxy of the system"
+    )]
+    RouteUnsupported,
     #[error("browser action {action_id} failed ({code}): {message}")]
     Browser {
         action_id: String,
@@ -330,6 +338,7 @@ impl BrowserController {
             return Err(ControlError::CreateUnavailable);
         }
         self.require_host_instance()?;
+        check_route(&parameters)?;
         // Held until the request is queued, so a concurrent create of this
         // agent, from this server or another one, sees it as pending.
         let admission = manifest::admit_create(self.identity())
@@ -1060,10 +1069,52 @@ pub(crate) fn protocol_kind(backend: BackendKind, websocket_negotiated: bool) ->
     }
 }
 
+/// A route sends a local Chromium or Firefox panel through a proxy. A remote
+/// target and Safari cannot apply one, so the create is refused before it is
+/// queued; the host refuses a configured Safari backend and an unknown name.
+fn check_route(parameters: &manifest::RemoteCreateParameters) -> Result<(), ControlError> {
+    let Some(route) = parameters.route.as_deref() else {
+        return Ok(());
+    };
+    if !manifest::valid_route_name(route) {
+        return Err(ControlError::InvalidRoute);
+    }
+    if parameters.target.is_some() || parameters.backend == Some(BackendKind::SafariWebDriver) {
+        return Err(ControlError::RouteUnsupported);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn a_route_is_refused_where_no_local_browser_can_apply_it() {
+        let parameters =
+            |route: &str, backend: Option<BackendKind>, target: Option<&str>| manifest::RemoteCreateParameters {
+                url: None,
+                backend,
+                target: target.map(str::to_string),
+                orientation: None,
+                route: Some(route.to_string()),
+                visible: true,
+            };
+        check_route(&parameters("fintermac", None, None)).expect("default backend");
+        check_route(&parameters("fintermac", Some(BackendKind::FirefoxBidi), None)).expect("firefox");
+        for refused in [
+            parameters("fintermac", Some(BackendKind::SafariWebDriver), None),
+            parameters("fintermac", None, Some("phone")),
+        ] {
+            let error = check_route(&refused).expect_err("no local browser");
+            assert!(error.to_string().contains("(unsupported_backend)"), "{error}");
+        }
+        for name in ["", "Home", "a b", "socks5://127.0.0.1:1080", &"a".repeat(65)] {
+            let error = check_route(&parameters(name, None, None)).expect_err("malformed");
+            assert!(error.to_string().contains("(invalid_route)"), "{error}");
+        }
+    }
 
     #[test]
     fn remote_panels_refuse_attachments_before_any_staging() {
@@ -1095,6 +1146,7 @@ mod tests {
             backend,
             target: target.map(str::to_string),
             orientation: None,
+            route: None,
             visible: true,
         };
         let conflict = |owned: Vec<BrowserManifest>, parameters| {

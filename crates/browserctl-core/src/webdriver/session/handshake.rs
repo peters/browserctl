@@ -80,9 +80,7 @@ pub(super) fn new_session_capabilities(
             // Headless Firefox otherwise inherits GTK overlay scrollbars,
             // which fade completely out of screenshots and leave a streamed
             // browser panel with no visible drag target.
-            options.insert(
-                "prefs".to_string(),
-                json!({
+            let mut prefs = json!({
                     "widget.gtk.overlay-scrollbars.enabled": false,
                     "ui.useOverlayScrollbars": 0,
                     "remote.bidi.dismiss_file_pickers.enabled": manual_file_chooser,
@@ -96,8 +94,19 @@ pub(super) fn new_session_capabilities(
                     "browser.download.manager.showWhenStarting": false,
                     "browser.download.always_ask_before_handling_new_types": false,
                     "browser.helperApps.neverAsk.saveToDisk": "application/pdf,application/octet-stream,application/zip,application/x-zip-compressed,application/msword,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.ms-excel,text/csv,text/plain,image/png,image/jpeg",
-                }),
-            );
+            });
+            // The profile keeps the proxy of an earlier session, so a session
+            // without an egress states the direct values too when the host
+            // manages the egress of the profile.
+            let egress_prefs = match &config.egress {
+                Some(egress) => egress.firefox_prefs().map_err(|error| error.to_string())?,
+                None if config.egress_managed => crate::Egress::direct_firefox_prefs(),
+                None => serde_json::Map::new(),
+            };
+            if let Value::Object(prefs) = &mut prefs {
+                prefs.extend(egress_prefs);
+            }
+            options.insert("prefs".to_string(), prefs);
             if let Some(command) = &config.firefox_command {
                 let binary = resolve_binary(command).map_err(|error| error.to_string())?;
                 options.insert("binary".to_string(), json!(binary));

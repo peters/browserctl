@@ -60,6 +60,7 @@ fn admit_at(root: &Path, identity: AgentIdentity<'_>, now: i64) -> std::io::Resu
     let lock = ManifestLock::acquire(&directory.join("browser-create-admission.json"))?;
     let mut pending = pending_at(root, identity, now)?;
     pending.extend(pending_at(&root.join("oriented-sessions"), identity, now)?);
+    pending.extend(pending_at(&root.join("routed-sessions"), identity, now)?);
     Ok(CreateAdmission { _lock: lock, pending })
 }
 
@@ -126,6 +127,7 @@ mod tests {
                 backend,
                 target: None,
                 orientation: None,
+                route: None,
                 visible: true,
                 duplicate_from: None,
             },

@@ -54,6 +54,8 @@ pub enum EgressError {
     Address,
     #[error("an egress proxy port is a number between 1 and 65535")]
     Port,
+    #[error("Firefox reads a `socks5://` or an `http://` egress; an `https://` proxy is Chromium only")]
+    FirefoxScheme,
 }
 
 /// The egress of one browser profile: the proxy that its traffic uses.
@@ -206,7 +208,107 @@ impl Egress {
     pub fn chromium_argument(&self) -> String {
         format!("--proxy-server={}", self.proxy)
     }
+
+    /// The Chromium switches of this egress: the proxy, and a WebRTC policy that
+    /// sends no UDP around the proxy, so a page cannot learn the address of the
+    /// machine through a peer connection.
+    #[must_use]
+    pub fn chromium_arguments(&self) -> [String; 2] {
+        [
+            self.chromium_argument(),
+            "--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string(),
+        ]
+    }
+
+    /// The scheme of the proxy, in lowercase.
+    #[must_use]
+    pub fn scheme(&self) -> String {
+        self.proxy
+            .split_once("://")
+            .map(|(scheme, _)| scheme.to_ascii_lowercase())
+            .unwrap_or_default()
+    }
+
+    /// Whether Firefox can apply this egress. Its manual proxy settings name a
+    /// SOCKS or a plain HTTP proxy; a proxy that speaks TLS is Chromium only.
+    #[must_use]
+    pub fn applies_to_firefox(&self) -> bool {
+        matches!(self.scheme().as_str(), "socks5" | "http")
+    }
+
+    /// The Firefox preferences of this egress.
+    ///
+    /// A SOCKS proxy resolves the names of the pages too
+    /// (`network.proxy.socks_remote_dns`), so no name lookup leaves the machine
+    /// around the proxy. Every proxy preference is stated, also the ones that
+    /// this egress does not use, because Firefox keeps a preference of an
+    /// earlier session in the profile.
+    ///
+    /// # Errors
+    /// The record cannot be read, or Firefox cannot apply its scheme.
+    pub fn firefox_prefs(&self) -> Result<serde_json::Map<String, serde_json::Value>, EgressError> {
+        if !self.applies_to_firefox() {
+            return Err(EgressError::FirefoxScheme);
+        }
+        let (host, port) = self.address().ok_or(EgressError::Address)?;
+        let host = host.trim_matches(['[', ']']).to_string();
+        let socks = self.scheme() == "socks5";
+        let mut prefs = Self::direct_firefox_prefs();
+        let mut set = |name: &str, value: serde_json::Value| {
+            prefs.insert(name.to_string(), value);
+        };
+        set("network.proxy.type", serde_json::json!(FIREFOX_MANUAL_PROXY));
+        if socks {
+            set("network.proxy.socks", serde_json::json!(host));
+            set("network.proxy.socks_port", serde_json::json!(port));
+            set("network.proxy.socks_remote_dns", serde_json::json!(true));
+            set("network.proxy.socks5_remote_dns", serde_json::json!(true));
+        } else {
+            set("network.proxy.http", serde_json::json!(host));
+            set("network.proxy.http_port", serde_json::json!(port));
+            set("network.proxy.ssl", serde_json::json!(host));
+            set("network.proxy.ssl_port", serde_json::json!(port));
+        }
+        set(
+            "media.peerconnection.ice.proxy_only_if_behind_proxy",
+            serde_json::json!(true),
+        );
+        Ok(prefs)
+    }
+
+    /// The Firefox preferences of a session without an egress. They are the
+    /// defaults of Firefox, stated so that a profile that an earlier session ran
+    /// behind a proxy goes direct again.
+    #[must_use]
+    pub fn direct_firefox_prefs() -> serde_json::Map<String, serde_json::Value> {
+        let mut prefs = serde_json::Map::new();
+        for (name, value) in [
+            ("network.proxy.type", serde_json::json!(FIREFOX_SYSTEM_PROXY)),
+            ("network.proxy.socks", serde_json::json!("")),
+            ("network.proxy.socks_port", serde_json::json!(0)),
+            ("network.proxy.socks_version", serde_json::json!(5)),
+            ("network.proxy.socks_remote_dns", serde_json::json!(false)),
+            ("network.proxy.socks5_remote_dns", serde_json::json!(true)),
+            ("network.proxy.http", serde_json::json!("")),
+            ("network.proxy.http_port", serde_json::json!(0)),
+            ("network.proxy.ssl", serde_json::json!("")),
+            ("network.proxy.ssl_port", serde_json::json!(0)),
+            ("network.proxy.share_proxy_settings", serde_json::json!(false)),
+            (
+                "media.peerconnection.ice.proxy_only_if_behind_proxy",
+                serde_json::json!(false),
+            ),
+        ] {
+            prefs.insert(name.to_string(), value);
+        }
+        prefs
+    }
 }
+
+/// `network.proxy.type` of the manual proxy settings.
+const FIREFOX_MANUAL_PROXY: u8 = 1;
+/// `network.proxy.type` of the system proxy settings, the Firefox default.
+const FIREFOX_SYSTEM_PROXY: u8 = 5;
 
 /// The socket addresses of one proxy host and port, within `bound`.
 ///
@@ -306,6 +408,68 @@ mod tests {
     }
 
     #[test]
+    fn the_chromium_switches_keep_webrtc_behind_the_proxy() {
+        let egress = Egress::parse("socks5://100.64.0.10:1080").unwrap();
+        assert_eq!(
+            egress.chromium_arguments(),
+            [
+                "--proxy-server=socks5://100.64.0.10:1080".to_string(),
+                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_socks_egress_sets_firefox_to_resolve_names_at_the_proxy() {
+        let prefs = Egress::parse("socks5://[::1]:1080").unwrap().firefox_prefs().unwrap();
+        assert_eq!(prefs["network.proxy.type"], 1);
+        assert_eq!(prefs["network.proxy.socks"], "::1");
+        assert_eq!(prefs["network.proxy.socks_port"], 1080);
+        assert_eq!(prefs["network.proxy.socks_version"], 5);
+        assert_eq!(prefs["network.proxy.socks_remote_dns"], true);
+        assert_eq!(prefs["network.proxy.socks5_remote_dns"], true);
+        assert_eq!(prefs["network.proxy.http"], "");
+        assert_eq!(prefs["media.peerconnection.ice.proxy_only_if_behind_proxy"], true);
+    }
+
+    #[test]
+    fn an_http_egress_sets_the_firefox_http_and_tls_proxy() {
+        let prefs = Egress::parse("http://proxy.example:3128")
+            .unwrap()
+            .firefox_prefs()
+            .unwrap();
+        assert_eq!(prefs["network.proxy.type"], 1);
+        assert_eq!(prefs["network.proxy.http"], "proxy.example");
+        assert_eq!(prefs["network.proxy.http_port"], 3128);
+        assert_eq!(prefs["network.proxy.ssl"], "proxy.example");
+        assert_eq!(prefs["network.proxy.ssl_port"], 3128);
+        assert_eq!(prefs["network.proxy.socks"], "");
+    }
+
+    #[test]
+    fn firefox_refuses_a_tls_proxy_and_direct_states_every_proxy_pref() {
+        let error = Egress::parse("https://proxy.example:8443")
+            .unwrap()
+            .firefox_prefs()
+            .unwrap_err();
+        assert_eq!(error, EgressError::FirefoxScheme);
+        let direct = Egress::direct_firefox_prefs();
+        let routed = Egress::parse("socks5://127.0.0.1:1080")
+            .unwrap()
+            .firefox_prefs()
+            .unwrap();
+        assert_eq!(direct["network.proxy.type"], 5);
+        let mut direct_names: Vec<_> = direct.keys().collect();
+        let mut routed_names: Vec<_> = routed.keys().collect();
+        direct_names.sort();
+        routed_names.sort();
+        assert_eq!(
+            direct_names, routed_names,
+            "a route change must reset every pref it set"
+        );
+    }
+
+    #[test]
     fn a_record_round_trips_through_serde() {
         let egress = Egress::parse("socks5://127.0.0.1:1080").unwrap();
         let text = serde_json::to_string(&egress).unwrap();
@@ -340,11 +504,11 @@ mod tests {
         for (config, expected) in [
             (
                 crate::BrowserConfig {
-                    egress: egress.clone(),
+                    egress: Some(Egress::parse("https://proxy.example:8443").unwrap()),
                     backend: crate::BackendKind::FirefoxBidi,
                     ..crate::BrowserConfig::default()
                 },
-                "applies to a chromium session",
+                "Chromium only",
             ),
             (
                 crate::BrowserConfig {
@@ -352,7 +516,14 @@ mod tests {
                     backend: crate::BackendKind::SafariWebDriver,
                     ..crate::BrowserConfig::default()
                 },
-                "applies to a chromium session",
+                "applies to a local chromium or firefox session",
+            ),
+            (
+                crate::BrowserConfig {
+                    egress_route: Some("home".into()),
+                    ..crate::BrowserConfig::default()
+                },
+                "requires an egress record",
             ),
             (
                 crate::BrowserConfig {
@@ -362,32 +533,40 @@ mod tests {
                 },
                 "--proxy-bypass-list=*",
             ),
-            (
-                crate::BrowserConfig {
-                    egress: egress.clone(),
-                    remote: serde_json::from_str(r#"{"targets":{"phone":{"provider":"example","browser_name":"chrome","platform_name":"android"}}}"#)
-                        .unwrap(),
-                    ..crate::BrowserConfig::default()
-                },
-                "remote target",
-            ),
         ] {
             let error = config.check_egress().unwrap_err().to_string();
             assert!(error.contains(expected), "{error}");
         }
         // The record on its own backend passes, and so does a session that names
         // its proxy only in an argument, as before the record existed.
+        for backend in [crate::BackendKind::ChromiumCdp, crate::BackendKind::FirefoxBidi] {
+            assert!(
+                crate::BrowserConfig {
+                    egress: egress.clone(),
+                    egress_route: Some("home".into()),
+                    backend,
+                    ..crate::BrowserConfig::default()
+                }
+                .check_egress()
+                .is_ok()
+            );
+        }
         assert!(
             crate::BrowserConfig {
-                egress,
+                extra_args: vec!["--proxy-bypass-list=*".into()],
                 ..crate::BrowserConfig::default()
             }
             .check_egress()
             .is_ok()
         );
+        // A catalog of remote targets does not make a local session remote.
         assert!(
             crate::BrowserConfig {
-                extra_args: vec!["--proxy-bypass-list=*".into()],
+                egress,
+                remote: serde_json::from_str(
+                    r#"{"targets":{"phone":{"provider":"example","browser_name":"chrome","platform_name":"android"}}}"#
+                )
+                .unwrap(),
                 ..crate::BrowserConfig::default()
             }
             .check_egress()

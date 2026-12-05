@@ -271,6 +271,7 @@ impl Driver {
             url: self.url.clone(),
             title: self.title.clone(),
             remote_target: self.config.remote.as_ref().map(|request| request.label.clone()),
+            route: self.config.browser.egress_route.clone(),
             remote_device: self.remote_device.clone(),
             remote_orientation: self.remote_orientation,
             remote_file_upload: self.file_transfer.is_some(),

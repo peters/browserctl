@@ -70,6 +70,11 @@ pub(crate) struct BrowserPanel {
     /// device session; absent for a local browser. Never an endpoint.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) remote_target: Option<String>,
+    /// Configured network route of a local panel whose traffic goes out
+    /// through a proxy (set with `browser_create` route or Horizon's
+    /// `browser_route`); absent for a direct panel. Never the proxy address.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) route: Option<String>,
     /// The allocated remote device as the provider's own evidence describes
     /// it (model, OS version, hardware evidence), verified against the
     /// target's requirement before the panel became ready. This, not the
@@ -131,6 +136,7 @@ impl BrowserPanel {
             automation_disclosure: value.automation_disclosure.as_str().to_string(),
             protocol,
             remote_target: value.remote_target,
+            route: value.route,
             remote_device: value.remote_device,
             remote_orientation: value.remote_orientation.and_then(|state| state.applied).map(Into::into),
             orientation_support: remote.then(|| {
@@ -275,6 +281,8 @@ pub(crate) struct CreateInput {
     pub(crate) target: Option<String>,
     /// Remote start orientation override; requires target. Provider default when omitted.
     pub(crate) orientation: Option<orientation::Orientation>,
+    /// Configured network route name (Horizon's `browser_routes`, listed by `browser_route` list) for a local Chromium or Firefox panel: its traffic, including name lookups for a SOCKS5 route, goes out through that route's proxy from the first request. Omit for the direct network. Horizon resolves the proxy; agents never see its address. An unknown name fails as `unknown_route`; Safari and a remote target refuse a route as `unsupported_backend`.
+    pub(crate) route: Option<String>,
     /// Whether the panel is shown initially (default true). Hidden panels remain live and controllable.
     pub(crate) visible: Option<bool>,
     /// Explicitly permit another panel of an engine this agent already holds, or any panel when backend is omitted or target is set while it owns one. One panel per named engine needs no opt-in. Use only for a user-requested independent session.

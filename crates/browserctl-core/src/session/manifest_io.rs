@@ -245,6 +245,7 @@ impl DriverState {
             url: self.url.clone(),
             title: self.title.clone(),
             remote_target: None,
+            route: self.config.browser.egress_route.clone(),
             remote_device: None,
             remote_file_upload: false,
             remote_orientation: None,

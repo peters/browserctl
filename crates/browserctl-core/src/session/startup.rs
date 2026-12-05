@@ -634,13 +634,13 @@ pub(super) fn create_page_target(link: &mut CdpLink, stop_requested: &AtomicBool
     result.get("targetId").and_then(|t| t.as_str()).map(str::to_string)
 }
 
-/// The Chromium switch of the egress record, when the profile host named one.
-///
-/// # Errors
-/// The session states an egress and also carries an argument that selects or
-/// bypasses a proxy, so one of the two would win in silence.
-fn egress_argument(config: &BrowserConfig) -> Option<String> {
-    config.egress.as_ref().map(crate::Egress::chromium_argument)
+/// The Chromium switches of the egress record, when the host named one.
+fn egress_arguments(config: &BrowserConfig) -> Vec<String> {
+    config
+        .egress
+        .as_ref()
+        .map(|egress| egress.chromium_arguments().to_vec())
+        .unwrap_or_default()
 }
 
 fn build_launch(config: &BrowserSessionConfig) -> Result<crate::process::ChromeLaunch, String> {
@@ -654,7 +654,7 @@ fn build_launch(config: &BrowserSessionConfig) -> Result<crate::process::ChromeL
         width: config.width,
         height: config.height,
         headless: config.browser.headless,
-        extra_args: egress_argument(&config.browser)
+        extra_args: egress_arguments(&config.browser)
             .into_iter()
             .chain(config.browser.extra_args.iter().cloned())
             .collect(),
@@ -669,12 +669,12 @@ pub(crate) fn profile_dir(config: &BrowserConfig, panel_local_id: &str) -> std::
 
 #[cfg(test)]
 mod egress_tests {
-    use super::egress_argument;
+    use super::egress_arguments;
 
     #[test]
     fn a_session_without_an_egress_adds_no_switch() {
         let config = crate::BrowserConfig::default();
-        assert_eq!(egress_argument(&config), None);
+        assert!(egress_arguments(&config).is_empty());
     }
 
     #[test]
@@ -684,7 +684,7 @@ mod egress_tests {
             ..crate::BrowserConfig::default()
         };
         assert_eq!(
-            egress_argument(&config).as_deref(),
+            egress_arguments(&config).first().map(String::as_str),
             Some("--proxy-server=socks5://100.64.0.10:1080")
         );
     }
