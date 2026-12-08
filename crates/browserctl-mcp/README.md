@@ -100,6 +100,12 @@ shell commands, files, or other MCP servers.
   an unknown name as `unknown_route`. A routed request waits in its own
   queue, so a host that does not read routes never opens it as a direct
   panel; the create then times out instead.
+- `browser_list` and `browser_panel` also include an optional `mirror` object
+  (`watchers`, `picture_format`, and optional `reason`) while other devices are
+  watching a mirrored panel. It is host-reported and read-only, absent when no
+  other device watches the panel or when the host does not report it, and its
+  `picture_format` and `reason` values are short display texts supplied by the
+  host.
 - `browser_screenshot` captures the latest decoded viewport frame of a ready
   browser panel, and `device_panel` with `operation: screenshot` captures the
   full source desktop of a connected native VNC viewer. The camera icon on a

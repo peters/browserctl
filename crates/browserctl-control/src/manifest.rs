@@ -11,7 +11,7 @@
 //!   writes a `handoff` request, and enqueues validated backend-neutral
 //!   actions),
 //! - the **UI host** (reads ownership for the chrome chip and stamps the
-//!   host-owned `hidden` and `workspace` fields).
+//!   host-owned `hidden`, `workspace`, and `mirror` fields).
 //!
 //! File-based on purpose: it works across process boundaries without putting
 //! a transport dependency in `horizon-browser`. It is not a supported agent
@@ -42,6 +42,7 @@ mod audit;
 mod capture;
 mod close;
 mod create;
+mod mirror;
 mod ownership;
 pub mod provider_usage;
 pub mod recovery;
@@ -66,6 +67,10 @@ pub use create::{
     CreateNavigation, PendingCreate, RemoteCreateParameters, admit_create, claim_create_request,
     complete_create_request, enqueue_create, enqueue_create_oriented, enqueue_duplicate, list_create_requests,
     record_create_status, take_create_result, valid_route_name,
+};
+pub use mirror::{
+    MAX_MIRROR_PICTURE_FORMAT_CHARS, MAX_MIRROR_REASON_CHARS, ManifestMirror, sync_host_mirror, sync_host_mirror_in,
+    validate_mirror,
 };
 pub use result::{action_result_path_for_root, default_action_result_path, take_action_result};
 pub use visibility::{
@@ -170,11 +175,15 @@ pub struct BrowserManifest {
     /// older hosts; workspace-scoped callers must treat both as out of scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<ManifestWorkspace>,
+    /// Host-owned mirror status. Absent when no other device watches the
+    /// panel, before the host stamps it, and on manifests from older hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror: Option<ManifestMirror>,
     /// The Horizon process running this panel's browser driver, recorded at
-    /// driver start. Only that host may stamp `hidden` and `workspace`, so a
-    /// second host whose board carries the same persisted panel id (a copied
-    /// or taken-over session, or a failed restore placeholder) can never
-    /// rewrite the authorization stamp.
+    /// driver start. Only that host may stamp `hidden`, `workspace`, and
+    /// `mirror`, so a second host whose board carries the same persisted panel
+    /// id (a copied or taken-over session, or a failed restore placeholder)
+    /// can never rewrite the authorization stamp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
     /// Private append-only JSONL action journal for this panel identity.
@@ -923,6 +932,7 @@ impl browserctl_core::BrowserCoordination for ManifestCoordination {
 fn adopt_driver_host(manifest: &mut BrowserManifest, host: &str) {
     if manifest.host.as_deref() != Some(host) {
         manifest.workspace = None;
+        manifest.mirror = None;
         manifest.owner = None;
         manifest.ownership_established = Some(false);
         manifest.actions.clear();
@@ -1020,6 +1030,7 @@ mod tests {
             title: "Example".to_string(),
             hidden: false,
             workspace: None,
+            mirror: None,
             host: None,
             audit_path: String::new(),
             owner: None,
