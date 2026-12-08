@@ -3,6 +3,8 @@
 mod control;
 #[cfg(target_os = "linux")]
 mod locale;
+#[cfg(unix)]
+mod parent_death;
 
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
@@ -18,7 +20,56 @@ use crate::cdp::parse_devtools_ws_url;
 
 pub(crate) use control::{ChromeProcessControl, ProcessLifecycle, ServiceProcess};
 
-pub(super) type ProcessChild = Child;
+pub(super) struct ProcessChild {
+    child: Child,
+    #[cfg(unix)]
+    watchdog: Option<parent_death::ParentDeathWatchdog>,
+}
+
+impl ProcessChild {
+    pub(super) fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    pub(super) fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.child.try_wait()
+    }
+
+    pub(super) fn kill(&mut self) -> std::io::Result<()> {
+        self.child.kill()
+    }
+
+    pub(super) fn take_stderr(&mut self) -> Option<ChildStderr> {
+        self.child.stderr.take()
+    }
+
+    #[cfg(unix)]
+    pub(super) fn stop_watchdog(&mut self) {
+        if let Some(watchdog) = self.watchdog.as_mut() {
+            watchdog.stop();
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    pub(super) fn watchdog_id(&self) -> Option<u32> {
+        self.watchdog.as_ref().map(parent_death::ParentDeathWatchdog::id)
+    }
+
+    #[cfg(all(test, unix))]
+    pub(super) fn close_watchdog_pipe_for_test(&mut self) {
+        if let Some(watchdog) = self.watchdog.as_mut() {
+            watchdog.close_pipe_for_test();
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    pub(super) fn try_wait_watchdog_for_test(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        match self.watchdog.as_mut() {
+            Some(watchdog) => watchdog.try_wait_for_test(),
+            None => Ok(None),
+        }
+    }
+}
 
 #[derive(Error, Debug)]
 pub enum ChromeError {
@@ -110,13 +161,6 @@ impl ChromeProcess {
 
         let mut command = Command::new(command);
         command.args(&args).stdout(Stdio::null()).stderr(Stdio::piped());
-        // Give Chrome an isolated process group so emergency cleanup can
-        // terminate helpers as well as the browser parent.
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            command.process_group(0);
-        }
         // Chromium must bind the socket itself. Release immediately before
         // spawn; startup detects the documented DevTools bind failure and
         // retries with a fresh reservation if another process wins this gap.
@@ -342,11 +386,34 @@ pub(super) fn spawn_process(command: Command) -> std::io::Result<ProcessChild> {
     let mut command = command;
     #[cfg(target_os = "linux")]
     locale::apply(&mut command);
-    command.spawn()
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Give each launched browser or service an isolated process group so
+        // teardown and the parent-death watchdog can terminate its whole tree.
+        command.process_group(0);
+    }
+    let child = command.spawn()?;
+    #[cfg(unix)]
+    let watchdog = match parent_death::ParentDeathWatchdog::arm(child.id()) {
+        Ok(watchdog) => Some(watchdog),
+        Err(error) => {
+            tracing::warn!(
+                pid = child.id(),
+                "failed to arm parent-death watchdog; continuing without it: {error}"
+            );
+            None
+        }
+    };
+    Ok(ProcessChild {
+        child,
+        #[cfg(unix)]
+        watchdog,
+    })
 }
 
 pub(super) fn take_stderr(child: &mut ProcessChild) -> Option<ChildStderr> {
-    child.stderr.take()
+    child.take_stderr()
 }
 
 /// Kill and reap a child with deadline-bounded status polling.
@@ -406,11 +473,21 @@ fn terminate_process_tree(child: &mut ProcessChild) -> std::io::Result<()> {
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|status| status.success());
-    if tree_killed || child.try_wait()?.is_some() {
+    let result = if tree_killed {
         Ok(())
     } else {
-        child.kill()
+        match child.try_wait() {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => child.kill(),
+            Err(error) => Err(error),
+        }
+    };
+    if result.is_ok() {
+        // Stop the watchdog only after a kill was sent. If no kill could be
+        // sent, it stays armed and still ends the tree when this process dies.
+        child.stop_watchdog();
     }
+    result
 }
 
 impl Drop for ChromeProcess {
@@ -548,13 +625,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn process_control_force_terminates_and_reaps_the_exact_child() {
-        use std::os::unix::process::CommandExt;
-
         let mut command = Command::new("/bin/sh");
-        command.args(["-c", "sleep 30"]).process_group(0);
-        let child = command
-            .spawn()
-            .unwrap_or_else(|error| panic!("spawn test child: {error}"));
+        command.args(["-c", "sleep 30"]);
+        let child = spawn_process(command).unwrap_or_else(|error| panic!("spawn test child: {error}"));
         let child = Arc::new(Mutex::new(child));
         let control = ChromeProcessControl::default();
         control.register(&child);
@@ -574,14 +647,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn process_control_force_honors_deadline_while_child_handle_is_busy() {
-        use std::os::unix::process::CommandExt;
-
         let mut command = Command::new("/bin/sh");
-        command.args(["-c", "sleep 30"]).process_group(0);
+        command.args(["-c", "sleep 30"]);
         let child = Arc::new(Mutex::new(
-            command
-                .spawn()
-                .unwrap_or_else(|error| panic!("spawn test child: {error}")),
+            spawn_process(command).unwrap_or_else(|error| panic!("spawn test child: {error}")),
         ));
         let control = ChromeProcessControl::default();
         control.register(&child);
@@ -603,8 +672,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn process_control_waits_for_late_child_registration_before_succeeding() {
-        use std::os::unix::process::CommandExt;
-
         let control = ChromeProcessControl::default();
         let worker_control = control.clone();
         let (started_tx, started_rx) = mpsc::channel();
@@ -622,11 +689,9 @@ mod tests {
         ));
 
         let mut command = Command::new("/bin/sh");
-        command.args(["-c", "sleep 30"]).process_group(0);
+        command.args(["-c", "sleep 30"]);
         let child = Arc::new(Mutex::new(
-            command
-                .spawn()
-                .unwrap_or_else(|error| panic!("spawn late test child: {error}")),
+            spawn_process(command).unwrap_or_else(|error| panic!("spawn late test child: {error}")),
         ));
         control.register(&child);
 

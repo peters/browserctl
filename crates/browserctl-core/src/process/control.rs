@@ -195,11 +195,6 @@ impl ServiceProcess {
     ) -> std::io::Result<Self> {
         let mut command = Command::new(command);
         command.args(args).stdout(Stdio::null()).stderr(Stdio::piped());
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            command.process_group(0);
-        }
         let mut child = spawn_process(command)?;
         let Some(stderr) = take_stderr(&mut child) else {
             let _ = kill_and_reap(&mut child, Duration::from_secs(3));
