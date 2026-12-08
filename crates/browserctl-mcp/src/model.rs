@@ -92,6 +92,12 @@ pub(crate) struct BrowserPanel {
     /// returned panel is already in that agent's workspace, while identities
     /// from outside Horizon see every live panel.
     pub(crate) visible: bool,
+    /// Mirror status that the host reports while other devices watch this
+    /// panel: the number of watching devices, the picture format the host
+    /// sends, and the reason when that is not the preferred format. Absent
+    /// when no device watches the panel and on hosts that do not report it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) mirror: Option<BrowserPanelMirror>,
     /// Recorded owner, retained across idle lease expiry. Actions recheck the
     /// workspace and live ownership lease before controlling the browser.
     pub(crate) owner: Option<String>,
@@ -107,6 +113,24 @@ pub(crate) struct BrowserPanel {
     pub(crate) capabilities: Vec<String>,
     pub(crate) network_capture: NetworkCaptureCapability,
     pub(crate) video_capture: VideoCaptureCapability,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub(crate) struct BrowserPanelMirror {
+    pub(crate) watchers: u32,
+    pub(crate) picture_format: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) reason: Option<String>,
+}
+
+impl From<manifest::ManifestMirror> for BrowserPanelMirror {
+    fn from(mirror: manifest::ManifestMirror) -> Self {
+        Self {
+            watchers: mirror.watchers,
+            picture_format: mirror.picture_format,
+            reason: mirror.reason,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -130,6 +154,10 @@ impl BrowserPanel {
         };
         let user_active = value.user_is_active(now);
         let handoff_pending = value.handoff_pending().is_some();
+        let mirror = value
+            .mirror
+            .filter(|mirror| manifest::validate_mirror(mirror).is_ok())
+            .map(BrowserPanelMirror::from);
         Self {
             panel_id: value.panel_local_id,
             backend: backend_name(value.backend).to_string(),
@@ -150,6 +178,7 @@ impl BrowserPanel {
             url: value.url,
             title: value.title,
             visible: !value.hidden,
+            mirror,
             owner,
             agent_state: BrowserPanelAgentState {
                 owned_by_caller,
@@ -1299,6 +1328,72 @@ mod tests {
             false,
         );
         assert!(waiting.passkey_pending);
+    }
+
+    #[test]
+    fn panel_record_projects_valid_mirror_omits_absent_and_drops_invalid() {
+        let valid = BrowserPanel::from_manifest(
+            BrowserManifest {
+                panel_local_id: "mirrored".to_string(),
+                url: "https://example.com".to_string(),
+                mirror: Some(
+                    manifest::ManifestMirror::new(2, "JPEG", Some("no hardware encoder")).expect("valid mirror"),
+                ),
+                ..BrowserManifest::default()
+            },
+            "agent",
+            false,
+        );
+        let valid_json = serde_json::to_value(&valid).expect("json");
+        assert_eq!(valid_json["mirror"]["watchers"], 2);
+        assert_eq!(valid_json["mirror"]["picture_format"], "JPEG");
+        assert_eq!(valid_json["mirror"]["reason"], "no hardware encoder");
+
+        let preferred = BrowserPanel::from_manifest(
+            BrowserManifest {
+                panel_local_id: "preferred".to_string(),
+                mirror: Some(manifest::ManifestMirror::new(1, "H.264", None).expect("valid mirror")),
+                ..BrowserManifest::default()
+            },
+            "agent",
+            false,
+        );
+        let preferred_json = serde_json::to_value(&preferred).expect("json");
+        assert_eq!(preferred_json["mirror"]["watchers"], 1);
+        assert_eq!(preferred_json["mirror"]["picture_format"], "H.264");
+        assert!(preferred_json["mirror"].get("reason").is_none());
+
+        let absent = BrowserPanel::from_manifest(
+            BrowserManifest {
+                panel_local_id: "unmirrored".to_string(),
+                ..BrowserManifest::default()
+            },
+            "agent",
+            false,
+        );
+        assert!(absent.mirror.is_none());
+        let absent_json = serde_json::to_value(&absent).expect("json");
+        assert!(absent_json.get("mirror").is_none());
+
+        let invalid = BrowserPanel::from_manifest(
+            BrowserManifest {
+                panel_local_id: "corrupt-mirror".to_string(),
+                url: "https://example.org".to_string(),
+                mirror: Some(manifest::ManifestMirror {
+                    watchers: 1,
+                    picture_format: "H.264\n".to_string(),
+                    reason: None,
+                }),
+                ..BrowserManifest::default()
+            },
+            "agent",
+            false,
+        );
+        assert_eq!(invalid.panel_id, "corrupt-mirror");
+        assert_eq!(invalid.url, "https://example.org");
+        assert!(invalid.mirror.is_none());
+        let invalid_json = serde_json::to_value(&invalid).expect("json");
+        assert!(invalid_json.get("mirror").is_none());
     }
 
     #[test]

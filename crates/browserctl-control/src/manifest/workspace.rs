@@ -32,7 +32,7 @@ pub const OUTSIDE_WORKSPACE_MESSAGE: &str = "agent is outside this browser panel
 /// What a host-state sync did to one manifest.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HostStampOutcome {
-    /// Presentation or membership changed and the manifest was rewritten.
+    /// Host-owned state changed and the manifest was rewritten.
     Written,
     /// The manifest already carried this host state; nothing was written.
     Unchanged,
