@@ -37,6 +37,7 @@ struct SharedLaunchIdentity {
     hide_native_window: bool,
     disclosure: crate::AutomationDisclosurePolicy,
     background_windows: bool,
+    x11_display: Option<String>,
 }
 
 impl SharedState {
@@ -152,6 +153,7 @@ impl SharedBrowserSession {
             disclosure: launch.automation_disclosure,
             // A headless browser has no window, so the setting has no effect there.
             background_windows: launch.background_windows && !launch.headless,
+            x11_display: (!launch.headless).then(|| launch.x11_display.clone()).flatten(),
         };
         let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.launch_identity.as_ref().is_some_and(|pinned| pinned != &identity) {

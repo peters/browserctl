@@ -660,6 +660,7 @@ fn build_launch(config: &BrowserSessionConfig) -> Result<crate::process::ChromeL
             .collect(),
         automation_disclosure: config.browser.automation_disclosure,
         background_windows: config.browser.background_windows,
+        x11_display: config.browser.x11_display.clone(),
     })
 }
 

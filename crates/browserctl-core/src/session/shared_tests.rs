@@ -421,6 +421,7 @@ fn shared_process_pins_profile_and_launch_settings_across_restarts() {
         extra_args: Vec::new(),
         automation_disclosure: crate::AutomationDisclosurePolicy::default(),
         background_windows: false,
+        x11_display: None,
     };
     assert!(group.pin_launch(&launch, false).is_ok());
     assert!(
@@ -461,8 +462,15 @@ fn a_headed_shared_process_pins_its_background_windows() {
         extra_args: Vec::new(),
         automation_disclosure: crate::AutomationDisclosurePolicy::default(),
         background_windows: true,
+        x11_display: Some(":97".into()),
     };
     assert!(group.pin_launch(&launch, false).is_ok());
+    launch.x11_display = Some(":98".into());
+    assert!(
+        group.pin_launch(&launch, false).is_err(),
+        "x11 display belongs to a headed process"
+    );
+    launch.x11_display = Some(":97".into());
     launch.background_windows = false;
     assert!(
         group.pin_launch(&launch, false).is_err(),
