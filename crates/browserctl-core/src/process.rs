@@ -121,6 +121,8 @@ pub struct ChromeLaunch {
     pub automation_disclosure: AutomationDisclosurePolicy,
     /// A headed browser starts with no window (`BrowserConfig::background_windows`).
     pub background_windows: bool,
+    /// Local X11 display (`DISPLAY`) for a headed Linux Chromium launch.
+    pub x11_display: Option<String>,
 }
 
 /// A running `Chrome` process plus its captured `DevTools` endpoint.
@@ -161,6 +163,7 @@ impl ChromeProcess {
 
         let mut command = Command::new(command);
         command.args(&args).stdout(Stdio::null()).stderr(Stdio::piped());
+        apply_launch_environment(&mut command, launch);
         // Chromium must bind the socket itself. Release immediately before
         // spawn; startup detects the documented DevTools bind failure and
         // retries with a fresh reservation if another process wins this gap.
@@ -326,6 +329,17 @@ fn stderr_reports_devtools_port_conflict(stderr: &str) -> bool {
     ]
     .iter()
     .any(|message| stderr.contains(message))
+}
+
+fn apply_launch_environment(command: &mut Command, launch: &ChromeLaunch) {
+    #[cfg(target_os = "linux")]
+    if !launch.headless
+        && let Some(display) = launch.x11_display.as_deref()
+    {
+        command.env("DISPLAY", display);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (command, launch);
 }
 
 fn launch_args(launch: &ChromeLaunch, devtools_port: u16) -> Result<Vec<String>> {
@@ -801,6 +815,7 @@ mod tests {
             extra_args: Vec::new(),
             automation_disclosure: AutomationDisclosurePolicy::MinimizeCommonSignals,
             background_windows: false,
+            x11_display: None,
         };
         let args = launch_args(&launch, 49_152).unwrap_or_default();
 
@@ -825,6 +840,7 @@ mod tests {
             extra_args: Vec::new(),
             automation_disclosure: AutomationDisclosurePolicy::BrowserDefault,
             background_windows: false,
+            x11_display: None,
         };
         let args = launch_args(&launch, 0).unwrap_or_default();
 
@@ -844,6 +860,7 @@ mod tests {
             extra_args: Vec::new(),
             automation_disclosure: AutomationDisclosurePolicy::BrowserDefault,
             background_windows: true,
+            x11_display: None,
         };
         let args = launch_args(&launch, 0).unwrap_or_default();
         assert!(args.iter().any(|argument| argument == "--no-startup-window"));
@@ -878,6 +895,7 @@ mod tests {
             extra_args: vec!["--enable-blink-features=ExperimentalFoo".to_string()],
             automation_disclosure: AutomationDisclosurePolicy::BrowserDefault,
             background_windows: false,
+            x11_display: None,
         };
         let args = launch_args(&launch, 0).unwrap_or_default();
 
@@ -891,5 +909,33 @@ mod tests {
                 .any(|argument| argument == "--enable-blink-features=ExperimentalFoo")
         );
         assert_eq!(args.last().map(String::as_str), Some("about:blank"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headed_launch_applies_x11_display_only_to_child_command() {
+        let mut launch = ChromeLaunch {
+            command: "chrome".to_string(),
+            profile_dir: PathBuf::from("profile"),
+            width: 1280,
+            height: 800,
+            headless: false,
+            extra_args: Vec::new(),
+            automation_disclosure: AutomationDisclosurePolicy::MinimizeCommonSignals,
+            background_windows: false,
+            x11_display: Some(":97".to_string()),
+        };
+        let mut headed = Command::new("chrome");
+        apply_launch_environment(&mut headed, &launch);
+        assert!(
+            headed
+                .get_envs()
+                .any(|(key, value)| key == "DISPLAY" && value == Some(std::ffi::OsStr::new(":97")))
+        );
+
+        launch.headless = true;
+        let mut headless = Command::new("chrome");
+        apply_launch_environment(&mut headless, &launch);
+        assert!(headless.get_envs().all(|(key, _)| key != "DISPLAY"));
     }
 }

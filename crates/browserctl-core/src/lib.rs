@@ -190,6 +190,12 @@ pub struct BrowserConfig {
     /// other backends. Not saved.
     #[serde(skip)]
     pub background_windows: bool,
+    /// Local X11 display (such as `:97`) for a headed Linux Chromium launch.
+    /// When set, `browserctl-core` passes `DISPLAY` to the spawned Chromium
+    /// process without changing the host process environment. Ignored on
+    /// non-Linux platforms, when headless, and by other backends. Not saved.
+    #[serde(skip)]
+    pub x11_display: Option<String>,
 }
 
 impl Default for BrowserConfig {
@@ -216,6 +222,7 @@ impl Default for BrowserConfig {
             remote: RemoteBrowserConfig::default(),
             webauthn_command: Vec::new(),
             background_windows: false,
+            x11_display: None,
         }
     }
 }
