@@ -32,7 +32,10 @@ multiple concurrent sessions.
 ## Automation disclosure policy
 
 `BrowserConfig::default()` uses
-`AutomationDisclosurePolicy::MinimizeCommonSignals`. Chromium avoids
+`AutomationDisclosurePolicy::MinimizeCommonSignals`. A local Linux Firefox
+launch with `private_x11_display` starts one private `Xvfb` server for the
+process when `Xvfb` is installed. The server uses a private wildcard cookie
+file and passes its display and authority only to the browser child. Chromium avoids
 automation-only launch switches, suppresses Blink's standard automation flag,
 and removes only the `HeadlessChrome` user-agent token and Client Hint brand
 while preserving Chromium-owned platform, architecture, versions, and GREASE
