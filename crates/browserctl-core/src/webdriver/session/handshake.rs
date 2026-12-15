@@ -66,7 +66,7 @@ pub(super) fn new_session_capabilities(
                 tracing::warn!(target: "browser", "failed to prepare the download folder: {error}");
             }
             let mut options = Map::new();
-            let mut args = Vec::with_capacity(5 + config.extra_args.len());
+            let mut args = Vec::with_capacity(6 + config.extra_args.len());
             if config.headless {
                 args.push("-headless".to_string());
             }
@@ -75,6 +75,9 @@ pub(super) fn new_session_capabilities(
                 "-profile".to_string(),
                 profile.to_string_lossy().to_string(),
             ]);
+            if let Some(display) = config.x11_display.as_deref() {
+                args.push(format!("--display={display}"));
+            }
             args.extend(config.extra_args.iter().cloned());
             options.insert("args".to_string(), json!(args));
             // Headless Firefox otherwise inherits GTK overlay scrollbars,

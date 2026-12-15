@@ -45,7 +45,8 @@ page-JS binding. Firefox can clear the Marionette and Remote Agent
 automation flags from the chrome context when `firefox_system_access` is
 true. That option starts geckodriver with `--allow-system-access`. Mozilla
 documents the flag as full system access for every local client that can
-reach the driver port, so it stays off unless you set it. The clear changes
+reach the driver port. It is on by default; set `firefox_system_access` to
+`false` to use the preload fallback instead. The clear changes
 a key pair only when both keys are already booleans, then stops. Current
 Firefox publishes `IsBrowserAutomationRunning` and the legacy `Active` keys.
 `Navigator.webdriver` reads the first pair, so `Active` stays as it was.

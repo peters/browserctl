@@ -1,5 +1,6 @@
 //! Exact child ownership and bounded automation-service teardown.
 
+use std::ffi::OsString;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -187,14 +188,32 @@ impl ChromeProcessControl {
 }
 
 impl ServiceProcess {
+    #[cfg(test)]
     pub(crate) fn spawn(
         command: &Path,
         args: &[String],
         control: ChromeProcessControl,
         label: &'static str,
     ) -> std::io::Result<Self> {
+        Self::spawn_with_environment(command, args, control, label, &[], &[])
+    }
+
+    pub(crate) fn spawn_with_environment(
+        command: &Path,
+        args: &[String],
+        control: ChromeProcessControl,
+        label: &'static str,
+        environment: &[(&str, OsString)],
+        remove_environment: &[&str],
+    ) -> std::io::Result<Self> {
         let mut command = Command::new(command);
         command.args(args).stdout(Stdio::null()).stderr(Stdio::piped());
+        for (key, value) in environment {
+            command.env(key, value);
+        }
+        for key in remove_environment {
+            command.env_remove(key);
+        }
         let mut child = spawn_process(command)?;
         let Some(stderr) = take_stderr(&mut child) else {
             let _ = kill_and_reap(&mut child, Duration::from_secs(3));
