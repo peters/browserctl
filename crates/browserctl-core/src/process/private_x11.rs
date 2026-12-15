@@ -129,10 +129,9 @@ fn write_authority_file() -> Result<PathBuf, String> {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());
-    let path = base.join(format!(
-        "browserctl-private-x11-{}-{nonce}.Xauthority",
-        std::process::id()
-    ));
+    // Snap-confined Firefox can read only the Xauthority names that its
+    // AppArmor profile allows in the user runtime directory.
+    let path = base.join(format!("xauth_browserctl-{}-{nonce}", std::process::id()));
     let mut cookie = [0_u8; 16];
     File::open("/dev/urandom")
         .and_then(|mut file| file.read_exact(&mut cookie))
