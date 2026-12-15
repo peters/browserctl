@@ -50,6 +50,8 @@ struct FirefoxLaunchIdentity {
     extra_args: Vec<String>,
     headless: bool,
     disclosure: crate::AutomationDisclosurePolicy,
+    x11_display: Option<String>,
+    x11_authority: Option<std::path::PathBuf>,
     /// Process-wide. A later page with a different value must not join.
     system_access: bool,
 }
@@ -69,6 +71,8 @@ impl GroupState {
             extra_args: config.extra_args.clone(),
             headless: config.headless,
             disclosure: config.automation_disclosure,
+            x11_display: config.x11_display.clone(),
+            x11_authority: config.x11_authority.clone(),
             system_access: config.firefox_system_access,
         };
         if self.launch_identity.as_ref().is_some_and(|pinned| pinned != &identity) {
@@ -1102,6 +1106,7 @@ mod tests {
         let mut state = GroupState::default();
         let config = crate::BrowserConfig {
             backend: crate::BackendKind::FirefoxBidi,
+            firefox_system_access: false,
             ..crate::BrowserConfig::default()
         };
         state.pin_launch(&config, "group", false).expect("pin");
@@ -1232,9 +1237,9 @@ mod tests {
         config.profile_root = Some(std::path::PathBuf::from("profile-b"));
         assert!(state.pin_launch(&config, "group", false).is_err());
         config.profile_root = Some(std::path::PathBuf::from("profile-a"));
-        config.firefox_system_access = true;
-        assert!(state.pin_launch(&config, "group", false).is_err());
         config.firefox_system_access = false;
+        assert!(state.pin_launch(&config, "group", false).is_err());
+        config.firefox_system_access = true;
         assert!(state.pin_launch(&config, "group", false).is_ok());
         config.headless = !config.headless;
         assert!(state.pin_launch(&config, "group", false).is_err());

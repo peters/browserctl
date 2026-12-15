@@ -127,8 +127,8 @@ pub struct BrowserConfig {
     ///
     /// Mozilla documents this flag as full system access. Any local client that
     /// can reach the driver port can then run with Firefox UI privileges for
-    /// the whole session. Leave this false. Minimized Firefox then uses the
-    /// preload fallback.
+    /// the whole session. It is on by default so minimize-common-signals keeps
+    /// the native getter; set it to false to use the preload fallback.
     pub firefox_system_access: bool,
     /// Explicit Chromium executable (absolute path or PATH name).
     pub command: Option<String>,
@@ -190,12 +190,23 @@ pub struct BrowserConfig {
     /// other backends. Not saved.
     #[serde(skip)]
     pub background_windows: bool,
-    /// Local X11 display (such as `:97`) for a headed Linux Chromium launch.
-    /// When set, `browserctl-core` passes `DISPLAY` to the spawned Chromium
-    /// process without changing the host process environment. Ignored on
-    /// non-Linux platforms, when headless, and by other backends. Not saved.
+    /// Local X11 display (such as `:97`) for a headed Linux Chromium launch,
+    /// or for a local Linux Firefox launch. When set, `browserctl-core` passes
+    /// `DISPLAY` to the spawned Chromium or Firefox process without changing
+    /// the host process environment. Ignored on non-Linux platforms, when
+    /// headless, and by Safari. Not saved.
     #[serde(skip)]
     pub x11_display: Option<String>,
+    /// Xauthority file paired with `x11_display` for a local Linux browser.
+    /// `browserctl-core` passes it only to the spawned browser and `WebDriver`
+    /// process. Not saved.
+    #[serde(skip)]
+    pub x11_authority: Option<PathBuf>,
+    /// Start a private Xvfb display for a local Linux Firefox launch when no
+    /// explicit X11 display is set. Ignored by other engines and platforms.
+    /// Not saved.
+    #[serde(skip)]
+    pub private_x11_display: bool,
 }
 
 impl Default for BrowserConfig {
@@ -205,7 +216,7 @@ impl Default for BrowserConfig {
             headless: true,
             hide_native_window: false,
             automation_disclosure: AutomationDisclosurePolicy::default(),
-            firefox_system_access: false,
+            firefox_system_access: true,
             command: None,
             firefox_command: None,
             geckodriver_command: None,
@@ -223,6 +234,8 @@ impl Default for BrowserConfig {
             webauthn_command: Vec::new(),
             background_windows: false,
             x11_display: None,
+            x11_authority: None,
+            private_x11_display: false,
         }
     }
 }
@@ -378,7 +391,7 @@ mod tests {
         assert_eq!(config.backend, BackendKind::FirefoxBidi);
         assert!(config.headless);
         assert!(!config.hide_native_window);
-        assert!(!config.firefox_system_access);
+        assert!(config.firefox_system_access);
         assert_eq!(
             config.automation_disclosure,
             AutomationDisclosurePolicy::MinimizeCommonSignals

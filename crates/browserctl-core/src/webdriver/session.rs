@@ -301,6 +301,31 @@ fn safari_input_for_host(
     }
 }
 
+fn local_launch_config(config: &crate::session::BrowserSessionConfig) -> crate::session::BrowserSessionConfig {
+    let mut effective = config.clone();
+    if effective.remote.is_some() || !effective.browser.private_x11_display {
+        return effective;
+    }
+    #[cfg(target_os = "linux")]
+    match crate::process::private_x11::acquire_private_x11() {
+        Ok(display) => {
+            effective.browser.headless = false;
+            effective.browser.private_x11_display = false;
+            effective.browser.x11_display = Some(display.display);
+            effective.browser.x11_authority = Some(display.authority);
+        }
+        Err(error) => {
+            tracing::warn!(%error, "private Firefox X11 display is unavailable; keeping the configured launch mode");
+            effective.browser.private_x11_display = false;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        effective.browser.private_x11_display = false;
+    }
+    effective
+}
+
 impl Driver {
     fn prepare_ready(
         &mut self,
@@ -420,6 +445,8 @@ impl Driver {
         remote_release: crate::session::RemoteReleaseReport,
         group: Option<&super::SharedFirefoxSession>,
     ) -> Result<Self, String> {
+        let effective_config = local_launch_config(config);
+        let config = &effective_config;
         let (mut host, session, remote_device, file_transfer, remote_orientation) =
             if let Some(request) = &config.remote {
                 let (host, session, device, orientation) =
@@ -1210,6 +1237,7 @@ mod tests {
         };
         let config = BrowserConfig {
             backend: BackendKind::FirefoxBidi,
+            firefox_system_access: false,
             profile_root: Some(profile_root.path().to_path_buf()),
             downloads_root: Some(profile_root.path().join("downloads")),
             ..BrowserConfig::default()
@@ -1281,9 +1309,14 @@ mod tests {
 
     #[test]
     fn native_flag_clear_requires_the_system_access_opt_in() {
-        let minimized = BrowserConfig {
+        let default = BrowserConfig {
             backend: BackendKind::FirefoxBidi,
             ..BrowserConfig::default()
+        };
+        assert!(super::startup::firefox_attempts_native_flag_clear(&default, true));
+        let minimized = BrowserConfig {
+            firefox_system_access: false,
+            ..default
         };
         assert!(!super::startup::firefox_attempts_native_flag_clear(&minimized, true));
         let opted_in = BrowserConfig {

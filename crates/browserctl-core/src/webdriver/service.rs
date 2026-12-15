@@ -78,6 +78,7 @@ impl WebDriverService {
         };
 
         let mut permit_system_access = note_system_access(config);
+        let (environment, remove_environment) = webdriver_environment(config);
         for attempt in 1..=STARTUP_ATTEMPTS {
             let webdriver_listener = reserve_loopback_listener()?;
             let address = webdriver_listener
@@ -106,8 +107,7 @@ impl WebDriverService {
             };
             drop(bidi_listener);
             drop(webdriver_listener);
-            let mut process = ServiceProcess::spawn(&command, &args, control.clone(), label)
-                .map_err(|error| format!("failed to start {label}: {error}"))?;
+            let mut process = spawn_service(&command, &args, control, label, &environment, &remove_environment)?;
             let http = HttpClient::new(address).map_err(|error| error.to_string())?;
             let deadline = Instant::now() + STARTUP_TIMEOUT;
             loop {
@@ -143,6 +143,33 @@ impl WebDriverService {
         }
         Err(format!("{label} exhausted startup attempts"))
     }
+}
+
+fn spawn_service(
+    command: &Path,
+    args: &[String],
+    control: &ChromeProcessControl,
+    label: &'static str,
+    environment: &[(&str, std::ffi::OsString)],
+    remove_environment: &[&str],
+) -> Result<ServiceProcess, String> {
+    ServiceProcess::spawn_with_environment(command, args, control.clone(), label, environment, remove_environment)
+        .map_err(|error| format!("failed to start {label}: {error}"))
+}
+
+fn webdriver_environment(config: &BrowserConfig) -> (Vec<(&'static str, std::ffi::OsString)>, Vec<&'static str>) {
+    let Some(authority) = config.x11_authority.as_ref() else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut environment = vec![
+        ("XAUTHORITY", authority.clone().into_os_string()),
+        ("GDK_BACKEND", std::ffi::OsString::from("x11")),
+        ("MOZ_ENABLE_WAYLAND", std::ffi::OsString::from("0")),
+    ];
+    if let Some(display) = config.x11_display.as_deref() {
+        environment.push(("DISPLAY", std::ffi::OsString::from(display)));
+    }
+    (environment, vec!["WAYLAND_DISPLAY", "WAYLAND_SOCKET", "MOZ_HEADLESS"])
 }
 
 enum DriverExit {
@@ -327,6 +354,7 @@ mod tests {
         assert!(!super::retry_without_system_access(false, false, ""));
         let config = crate::BrowserConfig {
             backend: BackendKind::FirefoxBidi,
+            firefox_system_access: false,
             ..crate::BrowserConfig::default()
         };
         let browser_default = crate::BrowserConfig {
@@ -391,5 +419,43 @@ mod tests {
         assert!(status_is_ready(&serde_json::json!({ "value": { "ready": true } })));
         assert!(!status_is_ready(&serde_json::json!({ "value": { "ready": false } })));
         assert!(!status_is_ready(&serde_json::json!({ "value": {} })));
+    }
+}
+
+#[cfg(test)]
+mod environment_tests {
+    use super::*;
+
+    #[test]
+    fn an_x11_authority_is_passed_only_as_child_environment() {
+        let config = BrowserConfig {
+            x11_display: Some(":97".to_string()),
+            x11_authority: Some(PathBuf::from("/run/example/Xauthority")),
+            ..BrowserConfig::default()
+        };
+        let (environment, removed) = webdriver_environment(&config);
+        assert!(
+            environment
+                .iter()
+                .any(|(key, value)| *key == "XAUTHORITY"
+                    && value == &std::ffi::OsString::from("/run/example/Xauthority"))
+        );
+        assert!(
+            environment
+                .iter()
+                .any(|(key, value)| *key == "DISPLAY" && value == &std::ffi::OsString::from(":97"))
+        );
+        assert!(environment.iter().any(|(key, _)| *key == "GDK_BACKEND"));
+        assert!(environment.iter().any(|(key, _)| *key == "MOZ_ENABLE_WAYLAND"));
+        assert!(removed.contains(&"WAYLAND_DISPLAY"));
+        assert!(removed.contains(&"WAYLAND_SOCKET"));
+        assert!(removed.contains(&"MOZ_HEADLESS"));
+    }
+
+    #[test]
+    fn a_session_without_an_x11_authority_gets_no_environment_override() {
+        let (environment, removed) = webdriver_environment(&BrowserConfig::default());
+        assert!(environment.is_empty());
+        assert!(removed.is_empty());
     }
 }
