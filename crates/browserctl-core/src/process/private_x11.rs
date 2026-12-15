@@ -123,9 +123,13 @@ fn start_private_x11() -> Result<RunningPrivateX11, String> {
 }
 
 fn write_authority_file() -> Result<PathBuf, String> {
-    let base = std::env::var_os("XDG_RUNTIME_DIR")
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
         .filter(|value| std::path::Path::new(value).is_absolute() && std::path::Path::new(value).is_dir())
-        .map_or_else(std::env::temp_dir, PathBuf::from);
+        .map(PathBuf::from);
+    if let Some(runtime) = runtime.as_deref() {
+        remove_stale_authority_files(runtime);
+    }
+    let base = runtime.unwrap_or_else(std::env::temp_dir);
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());
@@ -146,6 +150,28 @@ fn write_authority_file() -> Result<PathBuf, String> {
     file.write_all(&bytes)
         .map_err(|error| format!("failed to write the X11 authority file: {error}"))?;
     Ok(path)
+}
+
+fn remove_stale_authority_files(runtime: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(runtime) else {
+        return;
+    };
+    let current = std::process::id();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix("xauth_browserctl-") else {
+            continue;
+        };
+        let Some(pid) = rest.split('-').next().and_then(|value| value.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pid != current && !std::path::Path::new("/proc").join(pid.to_string()).exists() {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn authority_bytes(cookie: &[u8; 16]) -> Vec<u8> {
