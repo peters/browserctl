@@ -135,6 +135,10 @@ pub struct BrowserManifest {
     /// was established.
     #[serde(default)]
     pub automation_disclosure: browserctl_core::AutomationDisclosureStatus,
+    /// Active WebGL graphics renderer reported by the browser at startup.
+    /// Older manifests omit this field and deserialize as `unreported`.
+    #[serde(default)]
+    pub graphics_renderer: browserctl_core::GraphicsRenderer,
     /// Configured remote target name when the session runs at a remote grid.
     /// Never an endpoint or a credential; agents see the name only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -759,6 +763,7 @@ impl browserctl_core::BrowserCoordination for ManifestCoordination {
             adopt_driver_host(manifest, host_instance());
             manifest.backend = state.backend;
             manifest.automation_disclosure = state.automation_disclosure;
+            manifest.graphics_renderer.clone_from(&state.graphics_renderer);
             manifest.remote_target.clone_from(&state.remote_target);
             manifest.route.clone_from(&state.route);
             manifest.remote_device.clone_from(&state.remote_device);
@@ -782,6 +787,7 @@ impl browserctl_core::BrowserCoordination for ManifestCoordination {
         driver_update(panel_local_id, |manifest| {
             manifest.backend = state.backend;
             manifest.automation_disclosure = state.automation_disclosure;
+            manifest.graphics_renderer.clone_from(&state.graphics_renderer);
             manifest.remote_target.clone_from(&state.remote_target);
             manifest.route.clone_from(&state.route);
             manifest.remote_device.clone_from(&state.remote_device);
@@ -994,9 +1000,18 @@ mod tests {
             manifest.automation_disclosure,
             browserctl_core::AutomationDisclosureStatus::Unreported
         );
+        assert_eq!(
+            manifest.graphics_renderer,
+            browserctl_core::GraphicsRenderer::unreported()
+        );
         let explicit = r#"{
             "panel_local_id": "new",
             "automation_disclosure": "browser_default",
+            "graphics_renderer": {
+                "kind": "software",
+                "vendor": "Google Inc. (Google)",
+                "renderer": "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)"
+            },
             "browser_ws": "ws://127.0.0.1:1",
             "target_id": "T1",
             "url": "https://example.com",
@@ -1010,6 +1025,14 @@ mod tests {
             established.automation_disclosure,
             browserctl_core::AutomationDisclosureStatus::BrowserDefault
         );
+        assert_eq!(
+            established.graphics_renderer.kind,
+            browserctl_core::GraphicsRendererKind::Software
+        );
+        assert_eq!(
+            established.graphics_renderer.vendor.as_deref(),
+            Some("Google Inc. (Google)")
+        );
     }
 
     fn sample(id: &str) -> BrowserManifest {
@@ -1017,6 +1040,7 @@ mod tests {
             panel_local_id: id.to_string(),
             backend: browserctl_core::BackendKind::ChromiumCdp,
             automation_disclosure: browserctl_core::AutomationDisclosureStatus::default(),
+            graphics_renderer: browserctl_core::GraphicsRenderer::default(),
             remote_target: None,
             route: None,
             remote_device: None,

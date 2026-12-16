@@ -300,6 +300,66 @@ pub(super) fn establish_bidi(
     })
 }
 
+/// Upper bound for the startup WebGL renderer probe on a local browser's
+/// initial `about:blank` document.
+const GRAPHICS_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Probe the active WebGL graphics renderer once for a local `WebDriver`
+/// session before initial navigation. Remote sessions return `Unreported` so
+/// startup avoids an extra remote script round-trip.
+pub(super) fn probe_graphics_renderer(
+    host: &DriverHost,
+    session_id: &str,
+    bidi: Option<&mut JsonWsLink>,
+    context_id: Option<&str>,
+) -> crate::GraphicsRenderer {
+    probe_graphics_renderer_with(host.transport(), host.is_remote(), session_id, bidi, context_id)
+}
+
+fn probe_graphics_renderer_with(
+    transport: &dyn crate::webdriver::transport::ClassicTransport,
+    is_remote: bool,
+    session_id: &str,
+    bidi: Option<&mut JsonWsLink>,
+    context_id: Option<&str>,
+) -> crate::GraphicsRenderer {
+    if is_remote {
+        return crate::GraphicsRenderer::unreported();
+    }
+    if let (Some(link), Some(context)) = (bidi, context_id) {
+        let expression = format!("JSON.stringify(({}))", crate::graphics::WEBGL_RENDERER_PROBE_EXPRESSION);
+        let outcome = link.call(
+            GRAPHICS_PROBE_TIMEOUT,
+            "script.evaluate",
+            &serde_json::json!({
+                "expression": expression,
+                "target": { "context": context },
+                "awaitPromise": false,
+            }),
+        );
+        return match outcome.result {
+            Ok(reply) => crate::GraphicsRenderer::from_bidi_evaluate(&reply),
+            Err(error) => {
+                tracing::debug!(target: "browser", "startup BiDi WebGL renderer probe unavailable: {error}");
+                crate::GraphicsRenderer::unreported()
+            }
+        };
+    }
+    match transport.post(
+        &format!("/session/{session_id}/execute/sync"),
+        &serde_json::json!({
+            "script": crate::graphics::WEBDRIVER_RENDERER_PROBE_SCRIPT,
+            "args": [],
+        }),
+    ) {
+        Ok(reply) => crate::GraphicsRenderer::from_classic_execute(&reply),
+        Err(error) => {
+            tracing::debug!(target: "browser", "startup classic WebGL renderer probe unavailable: {error}");
+            crate::GraphicsRenderer::unreported()
+        }
+    }
+}
+
 /// The privileged chrome-context clear runs only for opted-in local Firefox.
 ///
 /// Older Firefox accepted chrome context without `--allow-system-access`.
@@ -320,4 +380,116 @@ fn session_digest(session_id: &str) -> String {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     std::hash::Hash::hash(session_id, &mut hasher);
     format!("{:016x}", std::hash::Hasher::finish(&hasher))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use serde_json::{Value, json};
+    use tungstenite::Message;
+
+    use crate::webdriver::http::HttpError;
+    use crate::webdriver::transport::ClassicTransport;
+    use crate::websocket::JsonWsLink;
+
+    struct MockTransport {
+        called: AtomicBool,
+        reply: Value,
+    }
+
+    impl ClassicTransport for MockTransport {
+        fn get(&self, _path: &str) -> Result<Value, HttpError> {
+            self.called.store(true, Ordering::Relaxed);
+            Ok(self.reply.clone())
+        }
+
+        fn post(&self, _path: &str, _body: &Value) -> Result<Value, HttpError> {
+            self.called.store(true, Ordering::Relaxed);
+            Ok(self.reply.clone())
+        }
+
+        fn delete(&self, _path: &str) -> Result<Value, HttpError> {
+            self.called.store(true, Ordering::Relaxed);
+            Ok(Value::Null)
+        }
+
+        fn request(
+            &self,
+            _method: &str,
+            _path: &str,
+            _body: Option<&Value>,
+            _read_timeout: Duration,
+        ) -> Result<Value, HttpError> {
+            self.called.store(true, Ordering::Relaxed);
+            Ok(self.reply.clone())
+        }
+    }
+
+    #[test]
+    fn bidi_probe_reads_renderer_from_target_context() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
+        let address = listener.local_addr().expect("mock address");
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept mock");
+            stream.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+            let mut socket = tungstenite::accept(stream).expect("mock handshake");
+            let Message::Text(text) = socket.read().expect("command") else {
+                panic!("expected text frame");
+            };
+            let command: Value = serde_json::from_str(&text).expect("json");
+            assert_eq!(command["method"], "script.evaluate");
+            assert_eq!(command["params"]["target"]["context"], "ctx-1");
+            let reply = json!({
+                "id": command["id"],
+                "result": {
+                    "type": "success",
+                    "result": {
+                        "type": "string",
+                        "value": r#"{"available":true,"unmasked":true,"vendor":"NVIDIA Corporation","renderer":"NVIDIA GeForce GTX 980"}"#
+                    }
+                }
+            });
+            socket.send(Message::Text(reply.to_string().into())).expect("reply");
+        });
+        let mut link = JsonWsLink::connect(&format!("ws://{address}/")).expect("connect mock");
+        let transport = MockTransport {
+            called: AtomicBool::new(false),
+            reply: Value::Null,
+        };
+        let renderer = super::probe_graphics_renderer_with(&transport, false, "s1", Some(&mut link), Some("ctx-1"));
+        assert_eq!(renderer.kind, crate::GraphicsRendererKind::Hardware);
+        assert_eq!(renderer.renderer.as_deref(), Some("NVIDIA GeForce GTX 980"));
+        assert!(!transport.called.load(Ordering::Relaxed));
+        drop(link);
+        server.join().expect("mock server");
+    }
+
+    #[test]
+    fn classic_probe_reads_renderer_and_remote_skips_probe() {
+        let local = MockTransport {
+            called: AtomicBool::new(false),
+            reply: json!({
+                "value": {
+                    "available": true,
+                    "unmasked": true,
+                    "vendor": "Apple Inc.",
+                    "renderer": "Apple GPU"
+                }
+            }),
+        };
+        let info = super::probe_graphics_renderer_with(&local, false, "s1", None, None);
+        assert_eq!(info.kind, crate::GraphicsRendererKind::Hardware);
+        assert!(local.called.load(Ordering::Relaxed));
+
+        let remote = MockTransport {
+            called: AtomicBool::new(false),
+            reply: json!({ "value": { "available": true, "unmasked": true, "renderer": "unused" } }),
+        };
+        let skipped = super::probe_graphics_renderer_with(&remote, true, "s1", None, None);
+        assert_eq!(skipped, crate::GraphicsRenderer::unreported());
+        assert!(!remote.called.load(Ordering::Relaxed));
+    }
 }

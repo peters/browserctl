@@ -19,6 +19,11 @@ impl DriverState {
         self.downloads = downloads;
     }
 
+    /// Record the active WebGL graphics renderer probed at startup.
+    pub(super) fn set_graphics_renderer(&mut self, renderer: crate::GraphicsRenderer) {
+        self.graphics_renderer = renderer;
+    }
+
     /// Make the next `tick_signals` re-read the manifest regardless of the
     /// interval, so ownership and handoff state is current.
     pub(super) fn request_signal_refresh(&mut self) {
@@ -240,6 +245,7 @@ impl DriverState {
                 .browser
                 .automation_disclosure
                 .ready_status(self.config.browser.backend),
+            graphics_renderer: self.graphics_renderer.clone(),
             browser_ws: self.browser_ws.clone(),
             target_id: self.target_id.clone().unwrap_or_default(),
             url: self.url.clone(),

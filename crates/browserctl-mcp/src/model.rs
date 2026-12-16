@@ -65,6 +65,12 @@ pub(crate) struct BrowserPanel {
     /// `unsupported_by_backend`. `unreported` means an older manifest omitted
     /// the field.
     pub(crate) automation_disclosure: String,
+    /// Active WebGL graphics renderer reported by the browser at startup.
+    /// `kind` is `hardware`, `software` (for example `SwiftShader` or llvmpipe),
+    /// `unavailable` (no WebGL context), or `unreported` (older manifest,
+    /// masked strings, or probe unavailable). `vendor` and `renderer` hold the
+    /// WebGL strings when reported.
+    pub(crate) graphics_renderer: BrowserPanelGraphicsRenderer,
     pub(crate) protocol: ProtocolKind,
     /// Configured remote target the panel runs at, when it is a remote
     /// device session; absent for a local browser. Never an endpoint.
@@ -115,6 +121,46 @@ pub(crate) struct BrowserPanel {
     pub(crate) video_capture: VideoCaptureCapability,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum GraphicsRendererKind {
+    Hardware,
+    Software,
+    Unavailable,
+    Unreported,
+}
+
+impl From<browserctl_core::GraphicsRendererKind> for GraphicsRendererKind {
+    fn from(kind: browserctl_core::GraphicsRendererKind) -> Self {
+        match kind {
+            browserctl_core::GraphicsRendererKind::Hardware => Self::Hardware,
+            browserctl_core::GraphicsRendererKind::Software => Self::Software,
+            browserctl_core::GraphicsRendererKind::Unavailable => Self::Unavailable,
+            browserctl_core::GraphicsRendererKind::Unreported => Self::Unreported,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub(crate) struct BrowserPanelGraphicsRenderer {
+    pub(crate) kind: GraphicsRendererKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) vendor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) renderer: Option<String>,
+}
+
+impl From<browserctl_core::GraphicsRenderer> for BrowserPanelGraphicsRenderer {
+    fn from(renderer: browserctl_core::GraphicsRenderer) -> Self {
+        let sanitized = renderer.sanitized();
+        Self {
+            kind: sanitized.kind.into(),
+            vendor: sanitized.vendor,
+            renderer: sanitized.renderer,
+        }
+    }
+}
+
 #[derive(Debug, Serialize, JsonSchema)]
 pub(crate) struct BrowserPanelMirror {
     pub(crate) watchers: u32,
@@ -162,6 +208,7 @@ impl BrowserPanel {
             panel_id: value.panel_local_id,
             backend: backend_name(value.backend).to_string(),
             automation_disclosure: value.automation_disclosure.as_str().to_string(),
+            graphics_renderer: BrowserPanelGraphicsRenderer::from(value.graphics_renderer),
             protocol,
             remote_target: value.remote_target,
             route: value.route,
@@ -1394,6 +1441,58 @@ mod tests {
         assert!(invalid.mirror.is_none());
         let invalid_json = serde_json::to_value(&invalid).expect("json");
         assert!(invalid_json.get("mirror").is_none());
+    }
+
+    #[test]
+    fn panel_record_projects_and_sanitizes_graphics_renderer() {
+        let hardware = BrowserPanel::from_manifest(
+            BrowserManifest {
+                panel_local_id: "hw".to_string(),
+                graphics_renderer: browserctl_core::GraphicsRenderer::from_webgl_strings(
+                    Some("NVIDIA Corporation"),
+                    Some("NVIDIA GeForce GTX 980"),
+                    true,
+                ),
+                ..BrowserManifest::default()
+            },
+            "agent",
+            false,
+        );
+        let hw_json = serde_json::to_value(&hardware).expect("json");
+        assert_eq!(hw_json["graphics_renderer"]["kind"], "hardware");
+        assert_eq!(hw_json["graphics_renderer"]["vendor"], "NVIDIA Corporation");
+        assert_eq!(hw_json["graphics_renderer"]["renderer"], "NVIDIA GeForce GTX 980");
+
+        let software = BrowserPanel::from_manifest(
+            BrowserManifest {
+                panel_local_id: "sw".to_string(),
+                graphics_renderer: browserctl_core::GraphicsRenderer {
+                    kind: browserctl_core::GraphicsRendererKind::Software,
+                    vendor: Some("Google\tInc.\n".to_string()),
+                    renderer: Some("SwiftShader\x00driver".to_string()),
+                },
+                ..BrowserManifest::default()
+            },
+            "agent",
+            false,
+        );
+        let sw_json = serde_json::to_value(&software).expect("json");
+        assert_eq!(sw_json["graphics_renderer"]["kind"], "software");
+        assert_eq!(sw_json["graphics_renderer"]["vendor"], "Google Inc.");
+        assert_eq!(sw_json["graphics_renderer"]["renderer"], "SwiftShader driver");
+
+        let unreported = BrowserPanel::from_manifest(
+            BrowserManifest {
+                panel_local_id: "legacy".to_string(),
+                ..BrowserManifest::default()
+            },
+            "agent",
+            false,
+        );
+        let unreported_json = serde_json::to_value(&unreported).expect("json");
+        assert_eq!(unreported_json["graphics_renderer"]["kind"], "unreported");
+        assert!(unreported_json["graphics_renderer"].get("vendor").is_none());
+        assert!(unreported_json["graphics_renderer"].get("renderer").is_none());
     }
 
     #[test]

@@ -14,6 +14,8 @@ pub struct CoordinationState {
     /// Disclosure this session established. A Firefox preload getter is
     /// `PreloadFallback`, not the same value as a native flag clear.
     pub automation_disclosure: crate::AutomationDisclosureStatus,
+    /// Active WebGL graphics renderer reported by the browser at startup.
+    pub graphics_renderer: crate::GraphicsRenderer,
     pub browser_ws: String,
     pub target_id: String,
     pub url: String,

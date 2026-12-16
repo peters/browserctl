@@ -556,6 +556,9 @@ struct DriverState {
     /// before the caller page is attached. Reused across target reattaches so
     /// the main page never needs a diagnostic bootstrap navigation.
     native_user_agent_metadata: Option<serde_json::Value>,
+    /// Active WebGL graphics renderer probed once on the fresh `about:blank`
+    /// target before initial navigation.
+    graphics_renderer: crate::GraphicsRenderer,
     session_id: Option<String>,
     target_id: Option<String>,
     main_frame_id: Option<String>,
@@ -648,6 +651,7 @@ impl DriverState {
             config: config.clone(),
             browser_ws: browser_ws.to_string(),
             native_user_agent_metadata,
+            graphics_renderer: crate::GraphicsRenderer::unreported(),
             session_id: None,
             target_id: None,
             main_frame_id: None,
