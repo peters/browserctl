@@ -266,6 +266,7 @@ impl Driver {
         CoordinationState {
             backend: self.config.browser.backend,
             automation_disclosure: self.disclosure_status,
+            graphics_renderer: self.graphics_renderer.clone(),
             browser_ws: self.automation_ws.clone(),
             target_id: self.context_id.clone().unwrap_or_default(),
             url: self.url.clone(),

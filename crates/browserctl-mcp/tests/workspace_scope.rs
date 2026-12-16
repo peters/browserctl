@@ -899,5 +899,79 @@ fn listed_disclosure<'a>(panels: &'a Value, id: &str) -> &'a str {
         .unwrap_or_else(|| panic!("{id} disclosure was not a string"))
 }
 
+#[test]
+fn list_and_panel_preserve_graphics_renderer() {
+    let home = tempfile::tempdir().expect("isolated home");
+    let workspace = || Some(ManifestWorkspace::new(HOST_A, "workspace-a", vec![AGENT_A.to_string()]));
+    let mut hw = manifest("hw-panel", workspace(), None);
+    hw.graphics_renderer = browserctl_core::GraphicsRenderer::from_webgl_strings(
+        Some("NVIDIA Corporation"),
+        Some("NVIDIA GeForce GTX 980"),
+        true,
+    );
+    write_manifest(home.path(), &hw);
+    let mut sw = manifest("sw-panel", workspace(), None);
+    sw.graphics_renderer = browserctl_core::GraphicsRenderer::from_webgl_strings(
+        Some("Google Inc. (Google)"),
+        Some("ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)"),
+        true,
+    );
+    write_manifest(home.path(), &sw);
+    let mut unavailable = manifest("no-webgl-panel", workspace(), None);
+    unavailable.graphics_renderer = browserctl_core::GraphicsRenderer::unavailable();
+    write_manifest(home.path(), &unavailable);
+    write_manifest(home.path(), &manifest("legacy-renderer-panel", workspace(), None));
+    let path = manifest_path_for_root(&horizon_root(home.path()), "legacy-renderer-panel");
+    let mut value: Value = serde_json::from_reader(std::fs::File::open(&path).expect("legacy file")).expect("json");
+    assert!(
+        value
+            .as_object_mut()
+            .expect("manifest object")
+            .remove("graphics_renderer")
+            .is_some(),
+        "the fixture must omit the field the way an older manifest does"
+    );
+    std::fs::write(&path, serde_json::to_vec(&value).expect("encode")).expect("rewrite legacy manifest");
+
+    let mut agent = McpProcess::start(home.path(), AGENT_A, Some(HOST_A));
+    let listed = agent.call("browser_list", &json!({}));
+    assert_eq!(listed["isError"], false, "{listed}");
+    let panels = &listed["structuredContent"]["panels"];
+    for (id, expected_kind, expected_renderer) in [
+        ("hw-panel", "hardware", Some("NVIDIA GeForce GTX 980")),
+        (
+            "sw-panel",
+            "software",
+            Some("ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)"),
+        ),
+        ("no-webgl-panel", "unavailable", None),
+        ("legacy-renderer-panel", "unreported", None),
+    ] {
+        let listed_panel = panels
+            .as_array()
+            .expect("browser_list panels")
+            .iter()
+            .find(|panel| panel["panel_id"] == id)
+            .unwrap_or_else(|| panic!("browser_list omitted {id}"));
+        assert_eq!(listed_panel["graphics_renderer"]["kind"], expected_kind);
+        assert_eq!(
+            listed_panel["graphics_renderer"]
+                .get("renderer")
+                .and_then(Value::as_str),
+            expected_renderer
+        );
+        let panel = agent.call("browser_panel", &json!({ "panel_id": id }));
+        assert_eq!(panel["isError"], false, "{panel}");
+        assert_eq!(panel["structuredContent"]["graphics_renderer"]["kind"], expected_kind);
+        assert_eq!(
+            panel["structuredContent"]["graphics_renderer"]
+                .get("renderer")
+                .and_then(Value::as_str),
+            expected_renderer
+        );
+    }
+    agent.close();
+}
+
 #[path = "workspace_scope/remote_handoff.rs"]
 mod remote_handoff;

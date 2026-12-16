@@ -19,6 +19,7 @@ mod error;
 mod evaluation;
 mod file_chooser;
 pub mod frames;
+mod graphics;
 pub use file_chooser::{FileChooserAnswer, FileChooserHandle, FileChooserRequest, FileChooserStatus, accepts_file};
 pub use semantic_files::FileAcceptPolicy;
 mod http_auth;
@@ -73,6 +74,7 @@ pub use disclosure::{AutomationDisclosurePolicy, AutomationDisclosureStatus};
 pub use egress::{Egress, EgressError};
 pub use error::BrowserError;
 pub use frames::{FrameData, FrameMetrics, FrameSlot, PageScrollState, TeachObservation};
+pub use graphics::{GraphicsRenderer, GraphicsRendererKind, MAX_GRAPHICS_STRING_CHARS};
 pub use input::{BrowserButton, BrowserEditCommand, BrowserInput, BrowserKey, BrowserKeyChord, BrowserModifiers};
 pub use native_select::{NativeSelectOption, NativeSelectPopup};
 pub use network::{

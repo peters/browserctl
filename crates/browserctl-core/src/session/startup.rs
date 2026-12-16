@@ -22,6 +22,8 @@ use super::{
 const DEVTOOLS_PORT_STARTUP_ATTEMPTS: usize = 3;
 /// Poll interval while the disclosure target loads its bootstrap page.
 const DISCLOSURE_DOCUMENT_POLL: Duration = Duration::from_millis(20);
+/// Upper bound for the startup WebGL renderer probe on `about:blank`.
+const GRAPHICS_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const DEVTOOLS_PORT_REAP_FAILURE: &str =
     "failed to reap Chromium after a DevTools-port conflict; aborting retry to preserve exact process ownership";
 
@@ -81,6 +83,8 @@ struct DriverConnection {
     /// Whether this browser accepted the panel download folder and reports
     /// the downloads it saves there.
     downloads_reporting: bool,
+    /// Active WebGL renderer probed on the fresh `about:blank` page.
+    graphics_renderer: crate::GraphicsRenderer,
 }
 
 fn initialize_driver(
@@ -298,6 +302,10 @@ fn initialize_target(
         return None;
     }
     let downloads_reporting = configure_downloads(&mut link, event_tx, stop_requested, downloads_dir);
+    let graphics_renderer = probe_graphics_renderer(&mut link, stop_requested, &session_id);
+    if cancel_target_startup(stop_requested, &mut chrome, &mut link, &target_id, event_tx) {
+        return None;
+    }
     Some(DriverConnection {
         chrome,
         link,
@@ -306,7 +314,32 @@ fn initialize_target(
         session_id,
         native_user_agent_metadata,
         downloads_reporting,
+        graphics_renderer,
     })
+}
+
+fn probe_graphics_renderer(
+    link: &mut CdpLink,
+    stop_requested: &AtomicBool,
+    session_id: &str,
+) -> crate::GraphicsRenderer {
+    match call_in_target(
+        link,
+        stop_requested,
+        session_id,
+        GRAPHICS_PROBE_TIMEOUT,
+        "Runtime.evaluate",
+        &serde_json::json!({
+            "expression": crate::graphics::WEBGL_RENDERER_PROBE_EXPRESSION,
+            "returnByValue": true,
+        }),
+    ) {
+        Ok(reply) => crate::GraphicsRenderer::from_cdp_evaluate(&reply),
+        Err(error) => {
+            tracing::debug!(target: "browser", "startup Chromium WebGL renderer probe unavailable: {error}");
+            crate::GraphicsRenderer::unreported()
+        }
+    }
 }
 
 fn prepare_disclosure_metadata(
@@ -570,6 +603,7 @@ pub(super) fn run_driver(
         downloads_directory.to_string_lossy().to_string(),
         connection.downloads_reporting,
     ));
+    state.set_graphics_renderer(connection.graphics_renderer);
     state.initialize_manifest();
     if !state.attach_setup(
         &mut connection.link,
@@ -988,5 +1022,53 @@ mod disclosure_document_tests {
 
         assert!(error.contains("about:blank"), "{error}");
         assert_eq!(reads_of(&commands, CHROMIUM_USER_AGENT_METADATA_EXPRESSION), 0);
+    }
+
+    #[test]
+    fn startup_graphics_probe_classifies_reply_and_fails_open_on_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
+        let address = listener.local_addr().expect("mock address");
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept mock");
+            let mut socket = tungstenite::accept(stream).expect("mock handshake");
+            let mut call_index = 0usize;
+            while let Ok(Message::Text(text)) = socket.read() {
+                let command: Value = serde_json::from_str(&text).expect("command JSON");
+                assert_eq!(command["method"], "Runtime.evaluate");
+                assert_eq!(command["sessionId"], "page-session");
+                let reply = if call_index == 0 {
+                    json!({
+                        "id": command["id"],
+                        "result": {
+                            "result": {
+                                "type": "object",
+                                "value": {
+                                    "available": true,
+                                    "unmasked": true,
+                                    "vendor": "Google Inc. (NVIDIA)",
+                                    "renderer": "ANGLE (NVIDIA, Vulkan 1.3.277 (NVIDIA GeForce GTX 980), NVIDIA)"
+                                }
+                            }
+                        }
+                    })
+                } else {
+                    json!({
+                        "id": command["id"],
+                        "error": { "code": -32000, "message": "context gone" }
+                    })
+                };
+                call_index += 1;
+                socket.send(Message::Text(reply.to_string().into())).expect("respond");
+            }
+        });
+        let mut link = CdpLink::connect(&format!("ws://{address}/")).expect("connect mock");
+        let hardware = super::probe_graphics_renderer(&mut link, &AtomicBool::new(false), "page-session");
+        assert_eq!(hardware.kind, crate::GraphicsRendererKind::Hardware);
+        assert_eq!(hardware.vendor.as_deref(), Some("Google Inc. (NVIDIA)"));
+
+        let fallback = super::probe_graphics_renderer(&mut link, &AtomicBool::new(false), "page-session");
+        assert_eq!(fallback, crate::GraphicsRenderer::unreported());
+        drop(link);
+        server.join().expect("mock server");
     }
 }

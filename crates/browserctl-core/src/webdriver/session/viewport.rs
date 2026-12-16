@@ -411,6 +411,7 @@ pub(in crate::webdriver::session) mod tests {
                 false,
                 false,
             ),
+            graphics_renderer: crate::GraphicsRenderer::unreported(),
             host,
             remote_release,
             remote_device: None,

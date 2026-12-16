@@ -63,6 +63,8 @@ struct Driver {
     /// Disclosure this session established. A Firefox preload getter is not
     /// reported as a native clear.
     disclosure_status: crate::AutomationDisclosureStatus,
+    /// Active WebGL graphics renderer probed once at startup for local sessions.
+    graphics_renderer: crate::GraphicsRenderer,
     host: DriverHost,
     /// Where `close` records what a remote release established, for the
     /// host's teardown signal.
@@ -468,17 +470,20 @@ impl Driver {
             capabilities,
         } = session;
         let BidiLink {
-            bidi,
+            mut bidi,
             context_id,
             automation_ws,
             disclosure,
             downloads_reported,
         } = establish_bidi(config, &mut host, &session_id, &capabilities, stop_requested)?;
+        let graphics_renderer =
+            startup::probe_graphics_renderer(&host, &session_id, bidi.as_mut(), context_id.as_deref());
         let downloads = downloads::panel_downloads(config, group, downloads_reported);
         let safari = safari_input_for_host(&host, &session_id, config.browser.backend)?;
         Ok(Self {
             config: config.clone(),
             disclosure_status: disclosure,
+            graphics_renderer,
             host,
             remote_release,
             remote_device,
