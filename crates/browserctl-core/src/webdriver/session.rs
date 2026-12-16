@@ -919,6 +919,19 @@ mod tests {
                 "an unreleased allocation is reported as unknown, never as failed"
             );
         }
+
+        let cancelled = RemoteStartFailure::CancelledAfterAllocation {
+            released: RemoteReleaseOutcome::Released,
+        };
+        let (established, event) = start_failure_outcome(&cancelled, "ios".into());
+        assert_eq!(established, Some(RemoteReleaseOutcome::Released));
+        assert!(matches!(
+            event,
+            RemoteSessionEvent::Released {
+                outcome: RemoteReleaseOutcome::Released,
+                ..
+            }
+        ));
     }
 
     #[test]

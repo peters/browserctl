@@ -316,7 +316,7 @@ pub(crate) struct CreateInput {
     pub(crate) visible: Option<bool>,
     /// Explicitly permit another panel of an engine this agent already holds, or any panel when backend is omitted or target is set while it owns one. One panel per named engine needs no opt-in. Use only for a user-requested independent session.
     pub(crate) allow_additional: Option<bool>,
-    /// Total host-and-browser startup timeout in milliseconds (5000-60000, default 60000).
+    /// Total host-and-browser startup timeout in milliseconds (5000-60000, default 60000 for local panels; 5000-630000, default 150000 when target is set).
     pub(crate) timeout_millis: Option<u64>,
 }
 

@@ -9,6 +9,7 @@ mod watchdog;
 
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -119,6 +120,9 @@ pub enum RemoteStartFailure {
         reason: String,
         released: RemoteReleaseOutcome,
     },
+    /// The caller stopped waiting while allocation was in flight, so the late
+    /// session response was released immediately rather than exposing a panel.
+    CancelledAfterAllocation { released: RemoteReleaseOutcome },
 }
 
 impl fmt::Display for RemoteStartFailure {
@@ -143,6 +147,10 @@ impl fmt::Display for RemoteStartFailure {
             Self::IdentityRejected { reason, released } => write!(
                 formatter,
                 "remote session released at once because the allocated device did not meet the target: {reason} ({released})"
+            ),
+            Self::CancelledAfterAllocation { released } => write!(
+                formatter,
+                "remote session arrived after startup was cancelled and was released immediately ({released})"
             ),
         }
     }
@@ -398,7 +406,11 @@ impl RemoteHost {
     ///
     /// # Errors
     /// See [`RemoteStartFailure`].
-    pub(super) fn allocate(&mut self, request: &RemoteSessionRequest) -> Result<Allocation, RemoteStartFailure> {
+    pub(super) fn allocate(
+        &mut self,
+        request: &RemoteSessionRequest,
+        stop_requested: &AtomicBool,
+    ) -> Result<Allocation, RemoteStartFailure> {
         let body = json!({ "capabilities": { "alwaysMatch": request.capabilities } });
         let session = match self
             .transport
@@ -424,6 +436,11 @@ impl RemoteHost {
                 released: release_session(&self.transport, &session.id),
             });
         }
+        if stop_requested.load(Ordering::Acquire) {
+            return Err(RemoteStartFailure::CancelledAfterAllocation {
+                released: release_session(&self.transport, &session.id),
+            });
+        }
         match Watchdog::start(
             Arc::clone(&self.transport),
             session.id.clone(),
@@ -440,6 +457,10 @@ impl RemoteHost {
             }
         }
         let device = self.device_identity(request, &session);
+        if stop_requested.load(Ordering::Acquire) {
+            let released = self.release(&session.id);
+            return Err(RemoteStartFailure::CancelledAfterAllocation { released });
+        }
         if let Err(reason) = identity::check_requirement(&request.device, &device) {
             tracing::warn!("remote device rejected for {}: {reason}", self.label);
             let released = self.release(&session.id);

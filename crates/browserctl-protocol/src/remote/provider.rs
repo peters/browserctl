@@ -238,6 +238,7 @@ pub struct RemoteSessionLimits {
 impl RemoteSessionLimits {
     pub const MAX_SESSIONS: (u32, u32) = (1, 8);
     pub const ALLOCATION_TIMEOUT_SECONDS: (u32, u32) = (10, 600);
+    pub const DEFAULT_ALLOCATION_TIMEOUT_SECONDS: u32 = 120;
     pub const IDLE_RELEASE_SECONDS: (u32, u32) = (30, 3_600);
     pub const MAX_SESSION_SECONDS: (u32, u32) = (60, 14_400);
 
@@ -281,7 +282,7 @@ impl Default for RemoteSessionLimits {
     fn default() -> Self {
         Self {
             max_sessions: 1,
-            allocation_timeout_seconds: 120,
+            allocation_timeout_seconds: Self::DEFAULT_ALLOCATION_TIMEOUT_SECONDS,
             idle_release_seconds: 180,
             max_session_seconds: 1_800,
         }

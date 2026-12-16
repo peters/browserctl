@@ -8,6 +8,19 @@ use browserctl_core::RemoteRecoveryStatus;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+/// Typed create failure code when the create deadline expires while a remote
+/// allocation is still pending or being cleaned up and no panel is available.
+pub const REMOTE_ALLOCATION_PENDING_CODE: &str = "remote_allocation_pending";
+
+/// Value-free, actionable message naming the safe allocation reference and a
+/// next step that works without a panel.
+#[must_use]
+pub fn remote_allocation_pending_message(reference: &str) -> String {
+    format!(
+        "the create deadline expired while the remote allocation was still pending, so its outcome is unknown and no panel is available (allocation reference: {reference}); any late session response will be released automatically, and capacity stays held until release is confirmed. Call browser_remote_allocations with operation=list or operation=reconcile for reference {reference} before creating another session."
+    )
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct RemoteAllocationSummary {
     pub reference: String,

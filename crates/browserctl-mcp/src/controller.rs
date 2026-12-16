@@ -10,6 +10,7 @@ use browserctl_control::manifest::{
 };
 use browserctl_core::{
     AgentActionResult, BackendKind, BrowserActionOutcome, BrowserControlAction, BrowserControlValue,
+    remote::RemoteSessionLimits,
 };
 use thiserror::Error;
 
@@ -36,6 +37,13 @@ pub(crate) const MAX_ACTION_TIMEOUT_MILLIS: u64 = 60_000;
 pub(crate) const RESULT_DELIVERY_HEADROOM_MILLIS: u64 = 5_000;
 const DEFAULT_CREATE_TIMEOUT_MILLIS: u64 = 60_000;
 const MIN_CREATE_TIMEOUT_MILLIS: u64 = 5_000;
+/// Headroom beyond a remote provider's allocation timeout for device identity,
+/// orientation checks, and initial navigation commit.
+const REMOTE_CREATE_STARTUP_HEADROOM_MILLIS: u64 = 30_000;
+const DEFAULT_REMOTE_CREATE_TIMEOUT_MILLIS: u64 =
+    RemoteSessionLimits::DEFAULT_ALLOCATION_TIMEOUT_SECONDS as u64 * 1_000 + REMOTE_CREATE_STARTUP_HEADROOM_MILLIS;
+const MAX_REMOTE_CREATE_TIMEOUT_MILLIS: u64 =
+    RemoteSessionLimits::ALLOCATION_TIMEOUT_SECONDS.1 as u64 * 1_000 + REMOTE_CREATE_STARTUP_HEADROOM_MILLIS;
 
 #[derive(Clone, Debug)]
 pub(crate) struct BrowserController {
@@ -142,6 +150,10 @@ pub(crate) enum ControlError {
         "browser create request {action_id} timed out after {timeout_millis} ms; call browser_list before retrying because a late panel may still be visible"
     )]
     CreateTimeout { action_id: String, timeout_millis: u64 },
+    #[error(
+        "remote browser create request {action_id} timed out after {timeout_millis} ms; no panel was returned and the allocation may still be pending or held. Call browser_list and browser_remote_allocations (operation=list) before retrying"
+    )]
+    RemoteCreateTimeout { action_id: String, timeout_millis: u64 },
     #[error("browser panel creation and duplication are available only to an agent panel launched inside Horizon")]
     CreateUnavailable,
     #[error(
@@ -361,12 +373,13 @@ impl BrowserController {
                 },
             });
         }
-        let timeout_millis = bounded_create_timeout(timeout_millis);
+        let remote_target = parameters.target.is_some();
+        let timeout_millis = bounded_create_timeout(timeout_millis, remote_target);
         let action_id =
             manifest::enqueue_create_oriented(self.identity(), parameters, Duration::from_millis(timeout_millis))
                 .map_err(|source| ControlError::internal_io("could not queue browser panel creation", source))?;
         drop(admission);
-        self.wait_for_create(action_id, timeout_millis).await
+        self.wait_for_create(action_id, timeout_millis, remote_target).await
     }
 
     pub(crate) async fn duplicate(
@@ -380,7 +393,7 @@ impl BrowserController {
         }
         self.require_host_instance()?;
         self.ensure_claim(panel_id)?;
-        let timeout_millis = bounded_create_timeout(timeout_millis);
+        let timeout_millis = bounded_create_timeout(timeout_millis, false);
         let action_id = manifest::enqueue_duplicate(
             self.identity(),
             panel_id,
@@ -388,10 +401,15 @@ impl BrowserController {
             Duration::from_millis(timeout_millis),
         )
         .map_err(|source| self.denied(panel_id, "could not queue browser duplication", source))?;
-        self.wait_for_create(action_id, timeout_millis).await
+        self.wait_for_create(action_id, timeout_millis, false).await
     }
 
-    async fn wait_for_create(&self, action_id: String, timeout_millis: u64) -> Result<CreateReceipt, ControlError> {
+    async fn wait_for_create(
+        &self,
+        action_id: String,
+        timeout_millis: u64,
+        remote_target: bool,
+    ) -> Result<CreateReceipt, ControlError> {
         let started = Instant::now();
         loop {
             if let Some(result) = manifest::take_create_result(&action_id, &self.actor)
@@ -430,9 +448,16 @@ impl BrowserController {
             // result then still travels through the locked manifest files,
             // so give its delivery the same headroom as engine-bounded actions.
             if started.elapsed() >= Duration::from_millis(timeout_millis + RESULT_DELIVERY_HEADROOM_MILLIS) {
-                return Err(ControlError::CreateTimeout {
-                    action_id,
-                    timeout_millis,
+                return Err(if remote_target {
+                    ControlError::RemoteCreateTimeout {
+                        action_id,
+                        timeout_millis,
+                    }
+                } else {
+                    ControlError::CreateTimeout {
+                        action_id,
+                        timeout_millis,
+                    }
                 });
             }
             tokio::time::sleep(RESULT_POLL_INTERVAL).await;
@@ -859,10 +884,16 @@ pub(crate) fn bounded_action_timeout(timeout_millis: Option<u64>) -> u64 {
     bounded_timeout(timeout_millis)
 }
 
-fn bounded_create_timeout(timeout_millis: Option<u64>) -> u64 {
-    timeout_millis
-        .unwrap_or(DEFAULT_CREATE_TIMEOUT_MILLIS)
-        .clamp(MIN_CREATE_TIMEOUT_MILLIS, MAX_ACTION_TIMEOUT_MILLIS)
+fn bounded_create_timeout(timeout_millis: Option<u64>, remote_target: bool) -> u64 {
+    if remote_target {
+        timeout_millis
+            .unwrap_or(DEFAULT_REMOTE_CREATE_TIMEOUT_MILLIS)
+            .clamp(MIN_CREATE_TIMEOUT_MILLIS, MAX_REMOTE_CREATE_TIMEOUT_MILLIS)
+    } else {
+        timeout_millis
+            .unwrap_or(DEFAULT_CREATE_TIMEOUT_MILLIS)
+            .clamp(MIN_CREATE_TIMEOUT_MILLIS, MAX_ACTION_TIMEOUT_MILLIS)
+    }
 }
 
 fn poll_action_result(panel_id: &str, action_id: &str) -> Result<Option<AgentActionResult>, ControlError> {
@@ -1204,9 +1235,16 @@ mod tests {
         assert_eq!(bounded_timeout(None), DEFAULT_ACTION_TIMEOUT_MILLIS);
         assert_eq!(bounded_timeout(Some(0)), 1);
         assert_eq!(bounded_timeout(Some(u64::MAX)), MAX_ACTION_TIMEOUT_MILLIS);
-        assert_eq!(bounded_create_timeout(None), DEFAULT_CREATE_TIMEOUT_MILLIS);
-        assert_eq!(bounded_create_timeout(Some(0)), MIN_CREATE_TIMEOUT_MILLIS);
-        assert_eq!(bounded_create_timeout(Some(u64::MAX)), MAX_ACTION_TIMEOUT_MILLIS);
+        assert_eq!(bounded_create_timeout(None, false), DEFAULT_CREATE_TIMEOUT_MILLIS);
+        assert_eq!(bounded_create_timeout(Some(0), false), MIN_CREATE_TIMEOUT_MILLIS);
+        assert_eq!(bounded_create_timeout(Some(u64::MAX), false), MAX_ACTION_TIMEOUT_MILLIS);
+        assert_eq!(bounded_create_timeout(None, true), DEFAULT_REMOTE_CREATE_TIMEOUT_MILLIS);
+        assert_eq!(bounded_create_timeout(Some(0), true), MIN_CREATE_TIMEOUT_MILLIS);
+        assert_eq!(bounded_create_timeout(Some(120_000), true), 120_000);
+        assert_eq!(
+            bounded_create_timeout(Some(u64::MAX), true),
+            MAX_REMOTE_CREATE_TIMEOUT_MILLIS
+        );
     }
 
     #[test]

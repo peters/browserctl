@@ -198,7 +198,8 @@ fn lifecycle_retains_the_original_reporting_binding_after_failed_release() {
         api_endpoint: report.endpoint(""),
     };
     let mut host = RemoteHost::connect(&request).expect("host");
-    host.allocate(&request).expect("allocation");
+    host.allocate(&request, &std::sync::atomic::AtomicBool::new(false))
+        .expect("allocation");
     let outcome = host.release("exact-session");
     assert!(matches!(outcome, RemoteReleaseOutcome::Failed { .. }));
     request.recovery.finish(Some(&outcome));

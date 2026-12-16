@@ -14,7 +14,9 @@ use probe::SessionProbe;
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RemoteRecoveryStatus {
+    /// The local driver is waiting for a provider response and no panel is available to close.
     #[default]
+    Pending,
     InUse,
     Unresolved,
     Reconciling,
@@ -32,6 +34,9 @@ impl RemoteRecoveryStatus {
     #[must_use]
     pub const fn message(self) -> &'static str {
         match self {
+            Self::Pending => {
+                "The local driver is still waiting for a provider response and no panel is available to close; check this reference again before creating another session."
+            }
             Self::InUse => "The local driver has not finished; close the panel first.",
             Self::Unresolved => "Release is unconfirmed. Reconcile this allocation to check its exact session.",
             Self::Reconciling => "Checking the exact session at the original provider.",
@@ -174,12 +179,26 @@ impl RemoteAllocation {
         state.scope = None;
     }
 
+    /// Record whether a controllable panel is currently available for the caller to close.
+    /// Has no effect once the driver has retired.
+    pub fn set_panel_available(&self, available: bool) {
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !state.retired {
+            state.status = if available {
+                RemoteRecoveryStatus::InUse
+            } else {
+                RemoteRecoveryStatus::Pending
+            };
+        }
+    }
+
     /// Called under the manifest deletion lock, after checking driver ownership.
     pub fn retain_scope(&self, scope: RemoteAllocationScope) {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .scope = Some(scope);
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.scope = Some(scope);
+        if !state.retired && state.status == RemoteRecoveryStatus::InUse {
+            state.status = RemoteRecoveryStatus::Pending;
+        }
     }
 
     /// Moves a scope the driver kept to `workspace`, for a panel the host moved

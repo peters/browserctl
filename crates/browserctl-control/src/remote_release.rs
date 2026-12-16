@@ -71,9 +71,12 @@ pub const fn close_release(
         Some(RemoteRecoveryStatus::AuthenticationRequired) => CloseRelease::Unconfirmed(CREDENTIAL_REJECTED),
         Some(RemoteRecoveryStatus::ProviderUnavailable) => CloseRelease::Unconfirmed(PROVIDER_UNAVAILABLE),
         Some(RemoteRecoveryStatus::UnsupportedResponse) => CloseRelease::Unconfirmed(UNSUPPORTED_RESPONSE),
-        Some(RemoteRecoveryStatus::Unresolved | RemoteRecoveryStatus::Reconciling | RemoteRecoveryStatus::InUse) => {
-            CloseRelease::Checking
-        }
+        Some(
+            RemoteRecoveryStatus::Unresolved
+            | RemoteRecoveryStatus::Reconciling
+            | RemoteRecoveryStatus::InUse
+            | RemoteRecoveryStatus::Pending,
+        ) => CloseRelease::Checking,
         // Without a record there is no exact session to check, so nothing
         // establishes either the release or a hold.
         Some(RemoteRecoveryStatus::IdentityUnavailable) | None => CloseRelease::Unconfirmed(NO_IDENTITY),
