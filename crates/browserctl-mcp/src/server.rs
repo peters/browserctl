@@ -89,7 +89,7 @@ impl HorizonBrowserMcp {
 
     #[tool(
         name = "browser_remote_allocations",
-        description = "List remote allocations owned by the calling agent in its current workspace, including unresolved holds after panels disappear. Use operation=list, then operation=reconcile with one returned reference to check that exact retired session at its original provider. This read-only provider check takes up to 15 seconds. Active, unidentified, unauthenticated or uncertain sessions keep their capacity. Only exact-session absence frees the corresponding lease. Repeated reconciliation is safe; credentials and provider session identifiers are never returned."
+        description = "List remote allocations owned by the calling agent in its current workspace, including pending allocations waiting on a provider response and unresolved holds after panels disappear. Use operation=list, then operation=reconcile with one returned reference to check that exact retired session at its original provider. This read-only provider check takes up to 15 seconds. Active, pending, unidentified, unauthenticated or uncertain sessions keep their capacity. Only exact-session absence frees the corresponding lease. Repeated reconciliation is safe; credentials and provider session identifiers are never returned."
     )]
     async fn browser_remote_allocations(
         &self,

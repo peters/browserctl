@@ -6,7 +6,9 @@ use std::time::{Duration, SystemTime};
 use serde::{Serialize, de::DeserializeOwned};
 
 pub(super) const MAX_PENDING_REQUESTS: usize = 32;
-const REQUEST_RETENTION: Duration = Duration::from_mins(5);
+/// Covers the longest configured remote allocation timeout plus startup headroom
+/// so an active remote create request is never pruned while waiting.
+const REQUEST_RETENTION: Duration = Duration::from_mins(15);
 
 pub(super) fn queue_lock_path(directory: &Path) -> PathBuf {
     directory.join("queue.json")

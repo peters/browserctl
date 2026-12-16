@@ -10,6 +10,7 @@ use std::time::Duration;
 use browserctl_control::manifest::{
     self, AgentIdentity, BrowserCloseRequest, BrowserCloseResult, BrowserCreateRequest, BrowserCreateResult,
     BrowserVisibilityResult, CreateNavigation, ManifestCoordination, ManifestWorkspace,
+    recovery::{REMOTE_ALLOCATION_PENDING_CODE, remote_allocation_pending_message},
 };
 use browserctl_control::remote_release::{self, CloseRelease, CloseReleaseFailure, close_release};
 use browserctl_control::remote_slots::{self, SlotError, SlotLease};
@@ -42,6 +43,7 @@ const CODES: &[&str] = &[
 
 struct Hosted {
     session: BrowserSession,
+    allocation: RemoteAllocation,
     visible: bool,
     ready: bool,
     lost: bool,
@@ -283,7 +285,8 @@ impl RemoteHost {
                 format!("could not save the remote hold: {error}"),
             )
         })?;
-        let coordination = ManifestCoordination::with_remote_allocation(Some(remote.recovery.clone()));
+        let allocation = remote.recovery.clone();
+        let coordination = ManifestCoordination::with_remote_allocation(Some(allocation.clone()));
         let browser = BrowserConfig {
             backend: remote.browser,
             headless: true,
@@ -316,6 +319,7 @@ impl RemoteHost {
             id,
             Hosted {
                 session,
+                allocation,
                 visible: request.visible,
                 ready: false,
                 lost: false,
@@ -371,12 +375,19 @@ impl RemoteHost {
                     code,
                     orientation_message(released),
                 ))
-            } else if hosted.lost || manifest::now_millis() >= request.deadline_at_millis {
+            } else if hosted.lost {
                 let message = hosted
                     .warning
                     .clone()
                     .unwrap_or_else(|| "the remote session did not become ready".into());
                 Some(BrowserCreateResult::failed(&request, "browser_start_failed", &message))
+            } else if manifest::now_millis() >= request.deadline_at_millis {
+                let message = remote_allocation_pending_message(hosted.allocation.reference());
+                Some(BrowserCreateResult::failed(
+                    &request,
+                    REMOTE_ALLOCATION_PENDING_CODE,
+                    &message,
+                ))
             } else if hosted.ready {
                 let owner = AgentIdentity::new(&request.actor, Some(&self.host));
                 Some(
@@ -407,7 +418,11 @@ impl RemoteHost {
                     let ready = matches!(result.outcome, manifest::BrowserCreateOutcome::Ready { .. });
                     if manifest::complete_create_request(&result).is_err() {
                         self.pending.push(request);
-                    } else if !ready {
+                    } else if ready {
+                        if let Some(hosted) = self.sessions.get(&id) {
+                            hosted.allocation.set_panel_available(true);
+                        }
+                    } else {
                         self.begin_stop(&id, None);
                     }
                 }
@@ -472,6 +487,7 @@ impl RemoteHost {
 
     fn begin_stop(&mut self, id: &str, close: Option<BrowserCloseRequest>) {
         if let Some(hosted) = self.sessions.remove(id) {
+            hosted.allocation.set_panel_available(false);
             self.stopping.insert(
                 id.to_owned(),
                 Stopping {

@@ -67,13 +67,18 @@ pub(super) fn start_remote(
     // until New Session answers or the failure below says otherwise.
     *remote_release.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     let allocated = RemoteHost::connect(request).and_then(|mut host| {
-        let allocation = host.allocate(request)?;
+        let allocation = host.allocate(request, stop_requested)?;
         let session_path = format!("/session/{}", allocation.session.id);
         let orientation = super::super::orientation::probe_support(host.transport(), &session_path);
-        if request.orientation().is_some() && stop_requested.load(Ordering::Acquire) {
-            return Err(RemoteStartFailure::OrientationRejected {
-                code: "browser_unavailable",
-                released: host.release(&allocation.session.id),
+        if stop_requested.load(Ordering::Acquire) {
+            let released = host.release(&allocation.session.id);
+            return Err(if request.orientation().is_some() {
+                RemoteStartFailure::OrientationRejected {
+                    code: "browser_unavailable",
+                    released,
+                }
+            } else {
+                RemoteStartFailure::CancelledAfterAllocation { released }
             });
         }
         Ok((host, allocation, orientation))
@@ -174,6 +179,13 @@ pub(super) fn start_failure_outcome(
             };
             (Some(released.clone()), event)
         }
+        RemoteStartFailure::CancelledAfterAllocation { released } => (
+            Some(released.clone()),
+            RemoteSessionEvent::Released {
+                label,
+                outcome: released.clone(),
+            },
+        ),
     }
 }
 

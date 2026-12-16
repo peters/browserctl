@@ -11,7 +11,7 @@ use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -169,11 +169,16 @@ struct Host {
 
 impl Host {
     fn start(root: &Path, endpoint: &str) -> Self {
+        Self::start_with_allocation_timeout(root, endpoint, 120)
+    }
+
+    fn start_with_allocation_timeout(root: &Path, endpoint: &str, allocation_timeout_seconds: u32) -> Self {
         private(&root.join("user"), &format!("{USER}\n"), 0o600);
         private(&root.join("key"), KEY, 0o600);
         let host_file = format!(
             "browser:\n  remote:\n    providers:\n      grid:\n        adapter: webdriver\n        endpoint: {endpoint}\n        \
-             authentication: {{ kind: basic, username_ref: user, password_ref: key }}\n    targets:\n      desktop:\n        \
+             authentication: {{ kind: basic, username_ref: user, password_ref: key }}\n        \
+             limits: {{ allocation_timeout_seconds: {allocation_timeout_seconds} }}\n    targets:\n      desktop:\n        \
              provider: grid\n        browser_name: chrome\n        platform_name: linux\n        \
              device: {{ kind: any }}\ncredential_files:\n  grid:\n    \
              user: {}\n    key: {}\n",
@@ -311,6 +316,13 @@ fn a_configured_target_opens_answers_and_is_released_on_close_and_on_exit() {
         .tool("browser_remote_allocations", &json!({"operation": "list"}))
         .expect("allocations");
     assert_eq!(held["allocations"][0]["provider"], "grid", "{held}");
+    assert_eq!(held["allocations"][0]["status"], "in_use", "{held}");
+    assert!(
+        held["allocations"][0]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("close the panel first")),
+        "{held}"
+    );
 
     let refused = host
         .tool("browser_create", &json!({"allow_additional": true}))
@@ -439,4 +451,197 @@ fn settled(host: &mut Host) -> Value {
         );
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// Start a provider whose first `POST /wd/hub/session` waits on `gate` before
+/// answering, while every subsequent request (such as `DELETE /session/{id}`)
+/// runs immediately on its own thread.
+fn gated_provider(gate: mpsc::Receiver<()>) -> (String, Arc<Mutex<Vec<Seen>>>, mpsc::Receiver<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind gated provider");
+    let endpoint = format!("http://{}/wd/hub", listener.local_addr().expect("address"));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let ended = Arc::new(Mutex::new(BTreeSet::new()));
+    let sessions = Arc::new(Mutex::new(0u32));
+    let (arrived_tx, arrived_rx) = mpsc::channel();
+    let gate = Arc::new(Mutex::new(Some(gate)));
+    let arrived = Arc::new(Mutex::new(Some(arrived_tx)));
+    let record = Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let record = Arc::clone(&record);
+            let ended = Arc::clone(&ended);
+            let sessions = Arc::clone(&sessions);
+            let gate = Arc::clone(&gate);
+            let arrived = Arc::clone(&arrived);
+            std::thread::spawn(move || {
+                let Some(request) = read_request(&stream) else { return };
+                record.lock().expect("record").push(request.clone());
+                if request.method == "POST"
+                    && request.path == "/wd/hub/session"
+                    && let Some(waiter) = gate.lock().expect("gate").take()
+                {
+                    if let Some(tx) = arrived.lock().expect("arrived").take() {
+                        let _ = tx.send(());
+                    }
+                    if waiter.recv().is_err() {
+                        return;
+                    }
+                }
+                let mut count = sessions.lock().expect("sessions");
+                let mut gone = ended.lock().expect("ended");
+                let (status, body) = answer(&request, &mut count, &mut gone, Release::Accepted);
+                drop(gone);
+                drop(count);
+                let body = body.to_string();
+                let _ = write!(
+                    &stream,
+                    "HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+    (endpoint, seen, arrived_rx)
+}
+
+#[test]
+fn create_timeout_during_allocation_reports_pending_then_identity_unavailable_without_close_prompt() {
+    let root = tempfile::tempdir().expect("root");
+    let (release_tx, release_rx) = mpsc::channel();
+    let (endpoint, seen, arrived_rx) = gated_provider(release_rx);
+    let mut host = Host::start_with_allocation_timeout(root.path(), &endpoint, 10);
+
+    let error = host
+        .tool("browser_create", &json!({"target": "desktop", "timeout_millis": 5000}))
+        .unwrap_err();
+    arrived_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("provider received New Session");
+    assert!(error.contains("remote_allocation_pending"), "{error}");
+    assert!(error.contains("browser_remote_allocations"), "{error}");
+
+    let panels = host.tool("browser_list", &json!({})).expect("list");
+    assert_eq!(panels["panels"].as_array().map(Vec::len), Some(0), "{panels}");
+
+    let listed = host
+        .tool("browser_remote_allocations", &json!({"operation": "list"}))
+        .expect("allocations while pending");
+    let allocations = listed["allocations"].as_array().expect("array");
+    assert_eq!(allocations.len(), 1, "{listed}");
+    let reference = allocations[0]["reference"].as_str().expect("reference").to_owned();
+    assert!(
+        error.contains(&reference),
+        "create error must name the safe reference {reference}: {error}"
+    );
+    assert_eq!(allocations[0]["status"], "pending", "{listed}");
+    let message = allocations[0]["message"].as_str().expect("message");
+    assert!(
+        !message.to_ascii_lowercase().contains("close the panel first"),
+        "pending allocation without a panel must not instruct closing a panel: {message}"
+    );
+    assert!(message.contains("waiting for a provider response"), "{message}");
+
+    // Hold remains counted while allocation is pending, and New Session is not replayed.
+    let second = host
+        .tool("browser_create", &json!({"target": "desktop", "timeout_millis": 5000}))
+        .unwrap_err();
+    assert!(second.contains("remote_session_limit_reached"), "{second}");
+
+    // Wait past the 10s provider allocation timeout; no identity arrived so hold stays.
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let after = loop {
+        let current = host
+            .tool(
+                "browser_remote_allocations",
+                &json!({"operation": "reconcile", "reference": reference}),
+            )
+            .expect("reconcile");
+        if current["allocations"][0]["status"] != "pending" {
+            break current;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "allocation did not reach identity_unavailable: {current}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(after["allocations"][0]["status"], "identity_unavailable", "{after}");
+    let new_sessions = seen
+        .lock()
+        .expect("seen")
+        .iter()
+        .filter(|request| request.method == "POST" && request.path == "/wd/hub/session")
+        .count();
+    assert_eq!(new_sessions, 1, "New Session must never be replayed");
+
+    drop(release_tx);
+    let (success, _stderr) = host.finish();
+    assert!(!success, "host with an unconfirmed hold exits non-zero");
+}
+
+#[test]
+fn late_session_response_after_create_timeout_releases_exact_session_and_frees_capacity() {
+    let root = tempfile::tempdir().expect("root");
+    let (release_tx, release_rx) = mpsc::channel();
+    let (endpoint, seen, arrived_rx) = gated_provider(release_rx);
+    let mut host = Host::start_with_allocation_timeout(root.path(), &endpoint, 15);
+
+    let error = host
+        .tool("browser_create", &json!({"target": "desktop", "timeout_millis": 5000}))
+        .unwrap_err();
+    arrived_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("provider received New Session");
+    assert!(error.contains("remote_allocation_pending"), "{error}");
+
+    let panels = host.tool("browser_list", &json!({})).expect("list");
+    assert_eq!(panels["panels"].as_array().map(Vec::len), Some(0), "{panels}");
+
+    let pending = host
+        .tool("browser_remote_allocations", &json!({"operation": "list"}))
+        .expect("allocations while pending");
+    assert_eq!(pending["allocations"][0]["status"], "pending", "{pending}");
+    let reference = pending["allocations"][0]["reference"]
+        .as_str()
+        .expect("reference")
+        .to_owned();
+    assert!(error.contains(&reference), "{error}");
+
+    // Deliver the late successful session response after create already timed out.
+    release_tx.send(()).expect("deliver late response");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let after = loop {
+        let current = host
+            .tool("browser_remote_allocations", &json!({"operation": "list"}))
+            .expect("allocations after late response");
+        if current["allocations"][0]["status"] == "released" {
+            break current;
+        }
+        assert!(Instant::now() < deadline, "late session was not released: {current}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(after["allocations"][0]["reference"], reference, "{after}");
+    let released = deletes(&seen);
+    assert_eq!(
+        released.len(),
+        1,
+        "late session must be deleted exactly once: {released:?}"
+    );
+    assert_eq!(released[0].path, "/wd/hub/session/fixture-1");
+    let new_sessions = seen
+        .lock()
+        .expect("seen")
+        .iter()
+        .filter(|request| request.method == "POST" && request.path == "/wd/hub/session")
+        .count();
+    assert_eq!(new_sessions, 1, "New Session must not be replayed");
+
+    // Once exact release is confirmed, capacity is available for a new create.
+    let created = host
+        .tool("browser_create", &json!({"target": "desktop"}))
+        .expect("second create after confirmed release");
+    let panel = created["panel"]["panel_id"].as_str().expect("panel id").to_owned();
+    host.tool("browser_close", &json!({"panel_id": panel})).expect("close");
+    let (success, stderr) = host.finish();
+    assert!(success, "{stderr}");
 }

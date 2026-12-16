@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -44,7 +45,7 @@ fn allocation_sends_one_authenticated_new_session_and_parses_the_id() {
     )]);
     let request = request(&server.endpoint("/wd/hub"));
     let mut host = RemoteHost::connect(&request).expect("connect");
-    let allocation = host.allocate(&request).expect("allocated");
+    let allocation = host.allocate(&request, &AtomicBool::new(false)).expect("allocated");
     assert_eq!(allocation.session.id, "abc-123");
     assert_eq!(allocation.session.capabilities["browserName"], "safari");
     assert_eq!(
@@ -72,7 +73,7 @@ fn a_webdriver_error_is_a_failed_allocation() {
     let request = request(&server.endpoint(""));
     let mut host = RemoteHost::connect(&request).expect("connect");
     assert_eq!(
-        host.allocate(&request).expect_err("failed"),
+        host.allocate(&request, &AtomicBool::new(false)).expect_err("failed"),
         RemoteStartFailure::AllocationFailed {
             error: "session not created".into(),
             message: "no device available".into(),
@@ -89,7 +90,7 @@ fn an_ambiguous_new_session_is_unknown_and_never_retried() {
     let request = request(&server.endpoint(""));
     let mut host = RemoteHost::connect(&request).expect("connect");
     let started = Instant::now();
-    let failure = host.allocate(&request).expect_err("timed out");
+    let failure = host.allocate(&request, &AtomicBool::new(false)).expect_err("timed out");
     assert!(
         started.elapsed() < Duration::from_millis(800),
         "the allocation timeout bounds the whole call"
@@ -109,7 +110,7 @@ fn a_success_without_a_safe_session_id_is_unknown() {
     let request = request(&server.endpoint(""));
     let mut host = RemoteHost::connect(&request).expect("connect");
     assert!(matches!(
-        host.allocate(&request).expect_err("no id"),
+        host.allocate(&request, &AtomicBool::new(false)).expect_err("no id"),
         RemoteStartFailure::AllocationUnknown { .. }
     ));
 }
@@ -148,7 +149,7 @@ fn the_watchdog_releases_at_the_hard_deadline_by_itself_and_activity_never_exten
     request.idle_release = Duration::from_millis(300);
     let mut host = RemoteHost::connect(&request).expect("connect");
     assert_eq!(host.check_expiry(), None, "no clock runs before a session exists");
-    host.allocate(&request).expect("allocated");
+    host.allocate(&request, &AtomicBool::new(false)).expect("allocated");
     let started = Instant::now();
     while host.check_expiry().is_none() && started.elapsed() < Duration::from_secs(3) {
         host.note_activity(Instant::now());
@@ -181,7 +182,7 @@ fn the_idle_clock_starts_when_allocation_succeeds() {
     request.max_session = Duration::from_secs(30);
     request.idle_release = Duration::from_millis(400);
     let mut host = RemoteHost::connect(&request).expect("connect");
-    host.allocate(&request)
+    host.allocate(&request, &AtomicBool::new(false))
         .expect("allocation slower than idle_release still succeeds");
     assert_eq!(
         host.check_expiry(),
@@ -204,7 +205,7 @@ fn release_before_expiry_stops_the_watchdog_and_deletes_once() {
     request.max_session = Duration::from_millis(300);
     request.idle_release = Duration::from_millis(200);
     let mut host = RemoteHost::connect(&request).expect("connect");
-    host.allocate(&request).expect("allocated");
+    host.allocate(&request, &AtomicBool::new(false)).expect("allocated");
     assert_eq!(host.release("early-1"), RemoteReleaseOutcome::Released);
     std::thread::sleep(Duration::from_millis(600));
     assert_eq!(server.recorded().len(), 2, "no delete after the driver released");
@@ -279,7 +280,7 @@ fn a_physical_requirement_is_verified_from_the_provider_record_before_the_panel_
         api_endpoint: api.endpoint(""),
     };
     let mut host = RemoteHost::connect(&request).expect("connect");
-    let allocation = host.allocate(&request).expect("verified");
+    let allocation = host.allocate(&request, &AtomicBool::new(false)).expect("verified");
     assert_eq!(allocation.device.model.as_deref(), Some("iPhone 16"));
     assert_eq!(allocation.device.os_version.as_deref(), Some("18.6"));
     assert_eq!(allocation.device.hardware, Some(DeviceEvidence::Physical));
@@ -314,7 +315,7 @@ fn a_device_that_does_not_meet_the_target_is_released_at_once() {
         api_endpoint: api.endpoint(""),
     };
     let mut host = RemoteHost::connect(&request).expect("connect");
-    let failure = host.allocate(&request).expect_err("rejected");
+    let failure = host.allocate(&request, &AtomicBool::new(false)).expect_err("rejected");
     assert_eq!(
         failure,
         RemoteStartFailure::IdentityRejected {
@@ -341,7 +342,9 @@ fn an_unreachable_record_leaves_a_physical_requirement_unverified_and_released()
         api_endpoint: api.endpoint(""),
     };
     let mut host = RemoteHost::connect(&request).expect("connect");
-    let failure = host.allocate(&request).expect_err("unverified");
+    let failure = host
+        .allocate(&request, &AtomicBool::new(false))
+        .expect_err("unverified");
     assert!(
         matches!(&failure, RemoteStartFailure::IdentityRejected { reason, released: RemoteReleaseOutcome::Released } if reason.contains("unverified hardware")),
         "{failure:?}"
@@ -360,7 +363,9 @@ fn an_unreachable_record_leaves_a_physical_requirement_unverified_and_released()
         os_version: Some("16".into()),
     };
     let mut host = RemoteHost::connect(&appium).expect("connect");
-    let allocation = host.allocate(&appium).expect("verified from capabilities");
+    let allocation = host
+        .allocate(&appium, &AtomicBool::new(false))
+        .expect("verified from capabilities");
     assert_eq!(allocation.device.hardware, Some(DeviceEvidence::Physical));
     assert_eq!(hub.recorded().len(), 1);
 }
@@ -427,7 +432,7 @@ fn a_rejected_credential_is_a_failed_allocation_with_nothing_held() {
     )]);
     let request = request(&server.endpoint("/wd/hub"));
     let mut host = RemoteHost::connect(&request).expect("connect");
-    let failure = host.allocate(&request).expect_err("refused");
+    let failure = host.allocate(&request, &AtomicBool::new(false)).expect_err("refused");
     match &failure {
         RemoteStartFailure::AllocationFailed { error, message } => {
             assert_eq!(
@@ -441,5 +446,95 @@ fn a_rejected_credential_is_a_failed_allocation_with_nothing_held() {
         server.recorded().len(),
         1,
         "no release for a session that never existed"
+    );
+}
+
+#[test]
+fn late_session_response_after_stop_releases_the_exact_session_without_replaying() {
+    let server = Server::start(vec![
+        allocated("late-exact-1").delayed(Duration::from_millis(200)),
+        Reply::json(200, &json!({"value": null})),
+    ]);
+    let mut request = request(&server.endpoint("/wd/hub"));
+    request.allocation_timeout = Duration::from_secs(3);
+    let stop = Arc::new(AtomicBool::new(false));
+    let cancel = Arc::clone(&stop);
+    let trigger = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        cancel.store(true, Ordering::Release);
+    });
+    let mut host = RemoteHost::connect(&request).expect("connect");
+    let failure = host
+        .allocate(&request, &stop)
+        .expect_err("cancelled while waiting for provider");
+    trigger.join().expect("trigger");
+    assert_eq!(
+        failure,
+        RemoteStartFailure::CancelledAfterAllocation {
+            released: RemoteReleaseOutcome::Released,
+        }
+    );
+    request.recovery.finish(Some(&RemoteReleaseOutcome::Released));
+    assert_eq!(request.recovery.status(), crate::RemoteRecoveryStatus::Released);
+    let seen = server.recorded();
+    assert_eq!(seen.len(), 2, "one New Session and one exact DELETE, never replayed");
+    assert_eq!(
+        (seen[0].method.as_str(), seen[0].path.as_str()),
+        ("POST", "/wd/hub/session")
+    );
+    assert_eq!(
+        (seen[1].method.as_str(), seen[1].path.as_str()),
+        ("DELETE", "/wd/hub/session/late-exact-1")
+    );
+}
+
+#[test]
+fn late_session_response_with_unconfirmed_delete_keeps_hold_for_exact_reconciliation() {
+    let server = Server::start(vec![
+        allocated("late-held-1").delayed(Duration::from_millis(200)),
+        Reply::json(
+            500,
+            &json!({"value": {"error": "unknown error", "message": "temporary provider failure"}}),
+        ),
+        Reply::json(404, &json!({"value": {"error": "invalid session id"}})),
+    ]);
+    let mut request = request(&server.endpoint("/wd/hub"));
+    request.allocation_timeout = Duration::from_secs(3);
+    let stop = Arc::new(AtomicBool::new(false));
+    let cancel = Arc::clone(&stop);
+    let trigger = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        cancel.store(true, Ordering::Release);
+    });
+    let mut host = RemoteHost::connect(&request).expect("connect");
+    let failure = host.allocate(&request, &stop).expect_err("cancelled");
+    trigger.join().expect("trigger");
+    let RemoteStartFailure::CancelledAfterAllocation { released } = failure else {
+        panic!("unexpected {failure:?}");
+    };
+    assert!(matches!(released, RemoteReleaseOutcome::Failed { .. }));
+    request.recovery.finish(Some(&released));
+    assert_eq!(request.recovery.status(), crate::RemoteRecoveryStatus::Unresolved);
+    assert!(!request.recovery.is_released());
+    request.recovery.reconcile();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while request.recovery.status() == crate::RemoteRecoveryStatus::Reconciling {
+        assert!(Instant::now() < deadline, "reconcile completes");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(request.recovery.status(), crate::RemoteRecoveryStatus::Released);
+    let seen = server.recorded();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(
+        (seen[0].method.as_str(), seen[0].path.as_str()),
+        ("POST", "/wd/hub/session")
+    );
+    assert_eq!(
+        (seen[1].method.as_str(), seen[1].path.as_str()),
+        ("DELETE", "/wd/hub/session/late-held-1")
+    );
+    assert_eq!(
+        (seen[2].method.as_str(), seen[2].path.as_str()),
+        ("GET", "/wd/hub/session/late-held-1/url")
     );
 }

@@ -4,6 +4,7 @@ use crate::webdriver::remote_http::{RemoteAuthorizationHeader, RemoteHttpClient}
 use crate::webdriver::test_server::{Reply, Server};
 use serde_json::json;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 mod provider;
@@ -53,7 +54,7 @@ fn lost_teardown_response_is_reconciled_without_reallocating_or_releasing_anothe
     ]);
     let request = super::super::tests::request(&server.endpoint("/wd/hub"));
     let mut host = RemoteHost::connect(&request).expect("host");
-    host.allocate(&request).expect("allocated");
+    host.allocate(&request, &AtomicBool::new(false)).expect("allocated");
     let outcome = host.release("private-session");
     assert!(matches!(
         outcome,
@@ -68,7 +69,9 @@ fn lost_teardown_response_is_reconciled_without_reallocating_or_releasing_anothe
     assert_eq!(server.recorded().len(), 5, "repeated reconciliation is local");
     let next = super::super::tests::request(&server.endpoint("/wd/hub"));
     let mut next_host = RemoteHost::connect(&next).expect("same provider");
-    next_host.allocate(&next).expect("next allocation without restart");
+    next_host
+        .allocate(&next, &AtomicBool::new(false))
+        .expect("next allocation without restart");
     assert_eq!(next_host.release("next-session"), RemoteReleaseOutcome::Released);
     let seen = server.recorded();
     assert_eq!(seen[4].method, "GET");
@@ -118,8 +121,29 @@ fn active_authentication_errors_outages_and_non_session_404s_keep_the_hold() {
 fn active_driver_missing_identity_and_concurrent_calls_do_not_start_extra_probes() {
     let allocation = RemoteAllocation::default();
     allocation.reconcile();
+    assert_eq!(allocation.status(), RemoteRecoveryStatus::Pending);
+    assert!(
+        !allocation.status().message().contains("close the panel first"),
+        "pending allocations without a panel must not instruct closing a panel"
+    );
+    assert!(
+        allocation
+            .status()
+            .message()
+            .contains("waiting for a provider response")
+    );
+    allocation.set_panel_available(true);
     assert_eq!(allocation.status(), RemoteRecoveryStatus::InUse);
+    assert!(allocation.status().message().contains("close the panel first"));
+    allocation.set_panel_available(false);
+    assert_eq!(allocation.status(), RemoteRecoveryStatus::Pending);
     allocation.finish(None);
+    allocation.set_panel_available(true);
+    assert_eq!(
+        allocation.status(),
+        RemoteRecoveryStatus::IdentityUnavailable,
+        "retired allocations ignore later panel availability updates"
+    );
     allocation.reconcile();
     assert_eq!(allocation.status(), RemoteRecoveryStatus::IdentityUnavailable);
     let server = Server::start(vec![
@@ -156,7 +180,7 @@ fn identity_is_retained_before_device_validation_can_reject_the_allocation() {
     let mut request = super::super::tests::request(&server.endpoint(""));
     request.device.kind = crate::remote::DeviceKind::Physical;
     let mut host = RemoteHost::connect(&request).expect("host");
-    assert!(host.allocate(&request).is_err());
+    assert!(host.allocate(&request, &AtomicBool::new(false)).is_err());
     request.recovery.finish(None);
     request.recovery.reconcile();
     assert_eq!(wait(&request.recovery), RemoteRecoveryStatus::Released);
@@ -220,11 +244,23 @@ fn an_unconfirmed_stamp_cannot_authorize_a_retired_manifest_snapshot() {
 
     let live = RemoteAllocation::default();
     live.mark_published();
+    live.set_panel_available(true);
     live.confirm_scope(false);
     live.confirm_scope(true);
     assert_eq!(
         live.status_for("host", "owner", "workspace", true),
         Some(RemoteRecoveryStatus::InUse)
+    );
+    live.retain_scope(super::RemoteAllocationScope {
+        admission_fallback: false,
+        host: "host".into(),
+        owner: Some("owner".into()),
+        workspace: Some("workspace".into()),
+    });
+    assert_eq!(
+        live.status_for("host", "owner", "workspace", true),
+        Some(RemoteRecoveryStatus::Pending),
+        "once the manifest is removed, no panel is available to close"
     );
 }
 
