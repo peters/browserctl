@@ -359,6 +359,8 @@ pub(crate) struct CreateInput {
     pub(crate) orientation: Option<orientation::Orientation>,
     /// Configured network route name (Horizon's `browser_routes`, listed by `browser_route` list) for a local Chromium or Firefox panel: its traffic, including name lookups for a SOCKS5 route, goes out through that route's proxy from the first request. Omit for the direct network. Horizon resolves the proxy; agents never see its address. An unknown name fails as `unknown_route`; Safari and a remote target refuse a route as `unsupported_backend`.
     pub(crate) route: Option<String>,
+    /// Open an isolated disposable local profile instead of sharing the host's persistent default profile (default false). Use when a clean cookie and website storage jar is needed (for example testing logged-out flows or a separate account). Not allowed together with target.
+    pub(crate) isolated: Option<bool>,
     /// Whether the panel is shown initially (default true). Hidden panels remain live and controllable.
     pub(crate) visible: Option<bool>,
     /// Explicitly permit another panel of an engine this agent already holds, or any panel when backend is omitted or target is set while it owns one. One panel per named engine needs no opt-in. Use only for a user-requested independent session.
