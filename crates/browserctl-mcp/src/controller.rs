@@ -210,6 +210,10 @@ pub(crate) enum ControlError {
         "browser_create failed (unsupported_backend): a route applies to a local chromium or firefox panel; a remote target states its egress at its provider and Safari uses the proxy of the system"
     )]
     RouteUnsupported,
+    #[error(
+        "browser_create failed (invalid_input): isolated requests a disposable local browser profile; do not combine isolated with target"
+    )]
+    IsolatedWithTarget,
     #[error("browser action {action_id} failed ({code}): {message}")]
     Browser {
         action_id: String,
@@ -351,6 +355,7 @@ impl BrowserController {
         }
         self.require_host_instance()?;
         check_route(&parameters)?;
+        check_isolated(&parameters)?;
         // Held until the request is queued, so a concurrent create of this
         // agent, from this server or another one, sees it as pending.
         let admission = manifest::admit_create(self.identity())
@@ -1116,6 +1121,13 @@ fn check_route(parameters: &manifest::RemoteCreateParameters) -> Result<(), Cont
     Ok(())
 }
 
+fn check_isolated(parameters: &manifest::RemoteCreateParameters) -> Result<(), ControlError> {
+    if parameters.isolated && parameters.target.is_some() {
+        return Err(ControlError::IsolatedWithTarget);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1130,6 +1142,7 @@ mod tests {
                 target: target.map(str::to_string),
                 orientation: None,
                 route: Some(route.to_string()),
+                isolated: false,
                 visible: true,
             };
         check_route(&parameters("fintermac", None, None)).expect("default backend");
@@ -1145,6 +1158,28 @@ mod tests {
             let error = check_route(&parameters(name, None, None)).expect_err("malformed");
             assert!(error.to_string().contains("(invalid_route)"), "{error}");
         }
+    }
+
+    #[test]
+    fn isolated_is_refused_when_combined_with_a_remote_target() {
+        let local = manifest::RemoteCreateParameters {
+            url: None,
+            backend: Some(BackendKind::ChromiumCdp),
+            target: None,
+            orientation: None,
+            route: None,
+            isolated: true,
+            visible: true,
+        };
+        check_isolated(&local).expect("local isolated create");
+
+        let remote = manifest::RemoteCreateParameters {
+            target: Some("phone".to_string()),
+            backend: None,
+            ..local
+        };
+        let error = check_isolated(&remote).expect_err("isolated + target must be refused");
+        assert!(error.to_string().contains("(invalid_input)"), "{error}");
     }
 
     #[test]
@@ -1178,6 +1213,7 @@ mod tests {
             target: target.map(str::to_string),
             orientation: None,
             route: None,
+            isolated: false,
             visible: true,
         };
         let conflict = |owned: Vec<BrowserManifest>, parameters| {

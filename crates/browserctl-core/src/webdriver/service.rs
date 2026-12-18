@@ -38,9 +38,9 @@ impl Drop for SafariLease {
 }
 
 impl WebDriverService {
-    pub(super) fn delete_session(&self, session_id: &str) {
+    pub(super) fn delete_session(&self, session_id: &str) -> bool {
         let path = format!("/session/{session_id}");
-        let _ = self.http.delete(&path);
+        self.http.delete(&path).is_ok()
     }
 
     pub(super) fn start(

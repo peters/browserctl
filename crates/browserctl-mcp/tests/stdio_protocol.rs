@@ -284,9 +284,20 @@ fn assert_listed_tools_keep_the_browser_contract(tools: &Value) {
             .is_some_and(|description| description.contains("browser_list is empty")
                 && description.contains("never create a helper panel")
                 && description.contains("allow_additional=true")
-                && description.contains("one panel per browser engine"))
+                && description.contains("one panel per browser engine")
+                && description.contains("isolated=true"))
     );
     assert!(create["inputSchema"].to_string().contains("allow_additional"));
+    assert!(
+        create["inputSchema"]["properties"].get("isolated").is_some(),
+        "browser_create schema must advertise optional isolated flag"
+    );
+    assert!(
+        !create["inputSchema"]["required"]
+            .as_array()
+            .is_some_and(|required| required.iter().any(|name| name == "isolated")),
+        "isolated stays optional"
+    );
     let network = listed_tool(tools, "browser_network");
     assert!(
         network["description"]
@@ -506,5 +517,101 @@ fn screenshot_refuses_standalone_without_claiming_browser() {
     assert_eq!(result["result"]["isError"], true);
     assert_eq!(std::fs::read(&path).unwrap(), before);
     assert!(manifest::read_at(&path).unwrap().owner.is_none());
+    process.close();
+}
+
+#[test]
+fn browser_create_dispatches_isolated_flag_and_refuses_isolated_with_target() {
+    use browserctl_control::manifest::{
+        self, BrowserCreateOutcome, BrowserCreateResult, BrowserManifest, ManifestWorkspace,
+    };
+
+    let home = tempfile::tempdir().expect("isolated home");
+    let root = home.path().join(".horizon");
+    let actor = "horizon:isolated-test";
+    let mut process = McpProcess::start_as(home.path(), actor);
+    process.send(&json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}
+    }));
+    process.notify(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    // Combining isolated=true with target must be refused before queuing.
+    let refused = process.send(&json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "browser_create", "arguments": {"isolated": true, "target": "phone"}}
+    }));
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    assert!(refused.to_string().contains("invalid_input"), "{refused}");
+
+    // Dispatching isolated=true for a local panel queues a request with isolated=true.
+    let worker_root = root.clone();
+    let worker = std::thread::spawn(move || {
+        let create_dir = worker_root.join("runtime").join("browser-create");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Ok(entries) = std::fs::read_dir(&create_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if !entry.file_name().to_string_lossy().ends_with(".request.json") {
+                        continue;
+                    }
+                    let bytes = std::fs::read(&path).expect("read request");
+                    let request: manifest::BrowserCreateRequest =
+                        serde_json::from_slice(&bytes).expect("decode request");
+                    assert!(request.isolated, "queued request must carry isolated=true");
+                    let panel_id = "isolated-panel".to_string();
+                    let manifest_path = manifest::manifest_path_for_root(&worker_root, &panel_id);
+                    manifest::write_at(
+                        &manifest_path,
+                        &BrowserManifest {
+                            panel_local_id: panel_id.clone(),
+                            host: Some("test-host".into()),
+                            workspace: Some(ManifestWorkspace {
+                                host_instance: "test-host".into(),
+                                local_id: "ws".into(),
+                                actors: vec![actor.into()],
+                            }),
+                            updated_at: manifest::now_millis(),
+                            ..BrowserManifest::default()
+                        },
+                    )
+                    .expect("write panel manifest");
+                    let result = BrowserCreateResult {
+                        request_id: request.request_id.clone(),
+                        actor: request.actor.clone(),
+                        outcome: BrowserCreateOutcome::Ready {
+                            panel_local_id: panel_id,
+                            navigation: Some(manifest::CreateNavigation::NotRequested),
+                            navigation_error: None,
+                            startup_millis: 10,
+                        },
+                    };
+                    let result_name = entry
+                        .file_name()
+                        .to_string_lossy()
+                        .replace(".request.json", ".result.json");
+                    let result_path = create_dir.join(result_name);
+                    std::fs::write(&result_path, serde_json::to_vec(&result).expect("encode result"))
+                        .expect("write result");
+                    let _ = std::fs::remove_file(&path);
+                    return;
+                }
+            }
+            assert!(std::time::Instant::now() < deadline, "isolated create was not queued");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    });
+
+    let created = process.send(&json!({
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": {"name": "browser_create", "arguments": {"isolated": true}}
+    }));
+    worker.join().expect("worker");
+    assert_eq!(created["result"]["isError"], false, "{created}");
+    assert_eq!(
+        created["result"]["structuredContent"]["panel"]["panel_id"],
+        "isolated-panel"
+    );
     process.close();
 }

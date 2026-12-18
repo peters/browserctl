@@ -251,6 +251,12 @@ impl RemoteHost {
                 "a standalone host does not duplicate remote sessions",
             );
         }
+        if request.isolated {
+            return fail(
+                "invalid_input",
+                "a standalone remote host serves only remote targets; isolated local profiles are not supported",
+            );
+        }
         if request.route.is_some() {
             return fail(
                 "unsupported_backend",

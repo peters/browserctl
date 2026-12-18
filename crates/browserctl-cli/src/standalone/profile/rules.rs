@@ -80,6 +80,12 @@ pub fn admit<'a>(
         };
         name.as_str()
     };
+    if request.isolated {
+        return Err(refuse(
+            "invalid_input",
+            "a profile host opens pages only in its named profiles; isolated disposable profiles are not supported",
+        ));
+    }
     if request.orientation.is_some() || request.backend.is_some() || request.route.is_some() {
         return Err(refuse(
             "unsupported_backend",

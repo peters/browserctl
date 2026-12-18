@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::process::{ChromeProcessControl, ProcessLifecycle};
+use crate::process::{ChromeProcessControl, GRACEFUL_SIGTERM_WAIT, ProcessLifecycle};
 use crate::websocket::{JsonWsError, JsonWsLink};
 
 use super::host::DriverHost;
@@ -226,7 +226,7 @@ impl SharedFirefoxSession {
                 return Err("shared Firefox requires a local service".into());
             };
             if let Err(error) = state.clear_replacement_native_automation_flag(&service.http, &session.id) {
-                service.delete_session(&session.id);
+                let _ = service.delete_session(&session.id);
                 drop(service);
                 return Err(error);
             }
@@ -330,8 +330,8 @@ impl GroupState {
     fn close(&mut self) {
         self.retiring.store(true, Ordering::Release);
         if let Some(service) = self.service.as_mut() {
-            service.delete_session(&self.session_id);
-            if service.process.kill() {
+            let deleted = service.delete_session(&self.session_id);
+            if service.process.graceful_shutdown(deleted, GRACEFUL_SIGTERM_WAIT) {
                 self.service = None;
             }
         } else {

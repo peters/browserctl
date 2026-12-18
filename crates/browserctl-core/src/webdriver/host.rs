@@ -5,6 +5,8 @@
 
 use std::process::ExitStatus;
 
+use crate::process::GRACEFUL_SIGTERM_WAIT;
+
 use super::remote::{RemoteExpiry, RemoteHost, RemoteReleaseOutcome};
 use super::service::WebDriverService;
 use super::transport::ClassicTransport;
@@ -113,12 +115,13 @@ impl DriverHost {
     }
 
     /// Release the session at the host. Remote hosts report what the
-    /// provider established; local drivers are killed right after.
+    /// provider established; local drivers shut down gracefully so cookies
+    /// and SQLite WAL flush cleanly before falling back to `SIGKILL`.
     pub(super) fn release(&mut self, session_id: &str) -> Option<RemoteReleaseOutcome> {
         match self {
             Self::Local(service) => {
-                service.delete_session(session_id);
-                let _ = service.process.kill();
+                let deleted = service.delete_session(session_id);
+                let _ = service.process.graceful_shutdown(deleted, GRACEFUL_SIGTERM_WAIT);
                 None
             }
             Self::Shared(page) => {

@@ -128,6 +128,7 @@ mod tests {
                 target: None,
                 orientation: None,
                 route: None,
+                isolated: false,
                 visible: true,
                 duplicate_from: None,
             },

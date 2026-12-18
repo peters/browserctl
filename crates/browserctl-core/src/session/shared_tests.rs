@@ -585,3 +585,33 @@ fn failed_auxiliary_target_close_keeps_ownership_until_retry_succeeds() {
     drop(right);
     drop(second);
 }
+
+#[test]
+fn emergency_terminate_reaches_process_while_last_page_holds_state_for_graceful_shutdown() {
+    let group = SharedBrowserSession::new("profile".into());
+    let reservation = group.clone().reserve(Arc::new(false.into()));
+    group.state.lock().expect("state").pages = 1;
+    let process = ChromeProcessControl::default();
+    let child = Arc::new(UnreapedProcess(true.into()));
+    assert!(!process.delegate(child));
+    let page = Arc::new(PageLifecycle {
+        state: Arc::clone(&group.state),
+        target: Mutex::new(Vec::new()),
+        closing: true.into(),
+        released: false.into(),
+        last_page: true.into(),
+        process,
+        drivers: Arc::clone(&group.drivers),
+        stops: Arc::clone(&group.stops),
+    });
+
+    // Simulate `SharedState::close_browser` holding `group.state` while waiting
+    // for Chromium to flush cookies and exit cleanly.
+    let held_state = group.state.lock().expect("hold state");
+    assert!(
+        page.terminate(Duration::from_millis(50)),
+        "emergency terminate on the last page must not block on group.state"
+    );
+    drop(held_state);
+    drop(reservation);
+}

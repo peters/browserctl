@@ -10,7 +10,10 @@ use std::time::{Duration, Instant};
 
 const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 
-use super::{ProcessChild, kill_and_reap, poll_and_cleanup_exited_tree, spawn_process, take_stderr};
+use super::{
+    GRACEFUL_POLL_INTERVAL, ProcessChild, cleanup_reaped_process_tree, kill_and_reap, poll_and_cleanup_exited_tree,
+    process_group_alive, signal_leader_term, signal_process_group_term, spawn_process, take_stderr,
+};
 
 /// Exact loopback automation-service process (`geckodriver` or
 /// `safaridriver`). The service owns the browser session it creates; normal
@@ -75,6 +78,14 @@ impl ChromeProcessControl {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .registration_settled = true;
+    }
+
+    #[must_use]
+    pub(crate) fn is_force_requested(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .force_requested
     }
 
     pub(super) fn clear(&self, child: &Arc<Mutex<ProcessChild>>) {
@@ -294,6 +305,80 @@ impl ServiceProcess {
         self.exit_status
     }
 
+    /// Gracefully stop the `WebDriver` service after session teardown.
+    ///
+    /// When `DELETE /session` succeeded, the browser child has already exited
+    /// cleanly, so `SIGTERM` targets the service leader (`geckodriver` /
+    /// `safaridriver`). When `DELETE /session` failed or timed out, `SIGTERM`
+    /// targets the process group and waits for both the leader and any
+    /// flushing browser descendants to exit before falling back to `SIGKILL`.
+    #[must_use]
+    pub(crate) fn graceful_shutdown(&mut self, session_deleted: bool, sigterm_wait: Duration) -> bool {
+        if self.child_status().is_some() {
+            self.control.clear(&self.child);
+            return true;
+        }
+        if !self.control.is_force_requested() && !sigterm_wait.is_zero() {
+            let (pid, signalled) = {
+                let mut child = self.child.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let pid = child.id();
+                let signalled = if session_deleted {
+                    signal_leader_term(&child)
+                } else {
+                    signal_process_group_term(&mut child)
+                };
+                (pid, signalled)
+            };
+            if signalled && self.wait_after_term(pid, session_deleted, sigterm_wait) {
+                self.drain_stderr_reader();
+                self.control.clear(&self.child);
+                return true;
+            }
+        }
+        if self.exit_status.is_some() {
+            // Leader already exited during the SIGTERM wait, but descendants
+            // remained in the process group past the grace deadline.
+            let mut child = self.child.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = cleanup_reaped_process_tree(&mut child);
+            drop(child);
+            self.drain_stderr_reader();
+            self.control.clear(&self.child);
+            return true;
+        }
+        self.kill()
+    }
+
+    fn wait_after_term(&mut self, pid: u32, leader_only: bool, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.control.is_force_requested() {
+                return false;
+            }
+            if leader_only {
+                if self.child_status().is_some() {
+                    return true;
+                }
+            } else {
+                if self.exit_status.is_none() {
+                    let mut child = self.child.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Ok(Some(status)) = child.try_wait() {
+                        self.exit_status = Some(status);
+                    }
+                }
+                if self.exit_status.is_some() && !process_group_alive(pid) {
+                    let mut child = self.child.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let _ = cleanup_reaped_process_tree(&mut child);
+                    return true;
+                }
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            std::thread::sleep(remaining.min(GRACEFUL_POLL_INTERVAL));
+        }
+    }
+
     #[must_use]
     pub(crate) fn kill(&mut self) -> bool {
         if self.child_status().is_some() {
@@ -449,6 +534,68 @@ mod tests {
         assert!(
             stderr.contains(message),
             "stderr after exit did not include the final line: {stderr}"
+        );
+    }
+
+    #[test]
+    fn service_graceful_shutdown_waits_for_descendant_flush_when_session_delete_failed() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let ready = root.path().join("ready");
+        let flushed = root.path().join("flushed");
+        // Simulate geckodriver exiting immediately on SIGTERM while a Firefox
+        // descendant catches SIGTERM, flushes its database, and exits cleanly.
+        let args = vec![
+            "-c".to_string(),
+            "/bin/sh -c 'trap \"sleep 0.15; printf flushed > \\\"$2\\\"; exit 0\" TERM; printf ready > \"$1\"; while :; do sleep 0.05; done' child \"$1\" \"$2\" & wait".to_string(),
+            "service-graceful-test".to_string(),
+            ready.display().to_string(),
+            flushed.display().to_string(),
+        ];
+        let control = ChromeProcessControl::default();
+        let mut process =
+            ServiceProcess::spawn(Path::new("/bin/sh"), &args, control.clone(), "test-driver").expect("spawn service");
+
+        let ready_deadline = Instant::now() + Duration::from_secs(2);
+        while !ready.is_file() && Instant::now() < ready_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ready.is_file());
+
+        assert!(process.graceful_shutdown(false, Duration::from_secs(2)));
+        assert!(control.is_reaped());
+        assert_eq!(std::fs::read_to_string(&flushed).expect("flushed"), "flushed");
+    }
+
+    #[test]
+    fn service_graceful_shutdown_kills_stubborn_descendant_after_sigterm_deadline() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let pid_file = root.path().join("descendant.pid");
+        let args = vec![
+            "-c".to_string(),
+            "/bin/sh -c 'trap \"\" TERM; printf \"%s\\n\" \"$$\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; sleep 30' child \"$1\" & wait".to_string(),
+            "service-stubborn-test".to_string(),
+            pid_file.display().to_string(),
+        ];
+        let control = ChromeProcessControl::default();
+        let mut process =
+            ServiceProcess::spawn(Path::new("/bin/sh"), &args, control.clone(), "test-driver").expect("spawn service");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !pid_file.is_file() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let descendant_pid = std::fs::read_to_string(&pid_file).expect("pid").trim().to_string();
+        assert!(process_exists(&descendant_pid));
+
+        assert!(process.graceful_shutdown(false, Duration::from_millis(150)));
+        assert!(control.is_reaped());
+        let reap_deadline = Instant::now() + Duration::from_secs(2);
+        while process_exists(&descendant_pid) && Instant::now() < reap_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !process_exists(&descendant_pid),
+            "stubborn descendant {descendant_pid} survived SIGKILL fallback"
         );
     }
 

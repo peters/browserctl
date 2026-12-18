@@ -57,6 +57,7 @@ mod tests {
             target: target.map(str::to_string),
             orientation: None,
             route: None,
+            isolated: false,
             visible: true,
         }
     }

@@ -54,6 +54,10 @@ pub struct BrowserCreateRequest {
     pub route: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duplicate_from: Option<String>,
+    /// Ask the host for an isolated disposable profile instead of sharing the
+    /// persistent default profile. Omitted / `false` keeps default behavior.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub isolated: bool,
     #[serde(default = "default_visible")]
     pub visible: bool,
     pub requested_at_millis: i64,
@@ -77,6 +81,7 @@ impl BrowserCreateRequest {
             orientation: None,
             route: None,
             duplicate_from: None,
+            isolated: false,
             visible: true,
             requested_at_millis: 0,
             deadline_at_millis: i64::MAX,
@@ -254,6 +259,28 @@ fn validate_route(route: Option<&str>, target: Option<&str>, backend: Option<Bac
     Ok(())
 }
 
+/// An isolated disposable profile applies only to a newly created local
+/// browser panel; it cannot be combined with a remote target or a duplicate of
+/// an existing shared session.
+fn validate_isolated(isolated: bool, target: Option<&str>, duplicate_from: Option<&str>) -> std::io::Result<()> {
+    if !isolated {
+        return Ok(());
+    }
+    if target.is_some() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "isolated requests a disposable local browser profile; do not combine isolated with target",
+        ));
+    }
+    if duplicate_from.is_some() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "isolated cannot be combined with duplicate_from",
+        ));
+    }
+    Ok(())
+}
+
 /// Whether `name` is a well-formed network route name.
 #[must_use]
 pub fn valid_route_name(name: &str) -> bool {
@@ -282,6 +309,7 @@ fn enqueue_at(
             target,
             orientation: None,
             route: None,
+            isolated: false,
             visible,
             duplicate_from: None,
         },
@@ -306,6 +334,7 @@ pub fn enqueue_create_oriented(
             target: parameters.target,
             orientation: parameters.orientation,
             route: parameters.route,
+            isolated: parameters.isolated,
             visible: parameters.visible,
             duplicate_from: None,
         },
@@ -320,6 +349,9 @@ pub struct RemoteCreateParameters {
     pub orientation: Option<browserctl_core::remote::RemoteOrientation>,
     /// Configured network route name for a local session.
     pub route: Option<String>,
+    /// Ask the host for an isolated disposable profile instead of the shared
+    /// persistent default profile.
+    pub isolated: bool,
     pub visible: bool,
 }
 
@@ -329,6 +361,7 @@ struct CreateParameters {
     target: Option<String>,
     orientation: Option<browserctl_core::remote::RemoteOrientation>,
     route: Option<String>,
+    isolated: bool,
     visible: bool,
     duplicate_from: Option<String>,
 }
@@ -352,6 +385,7 @@ pub fn enqueue_duplicate(
             target: None,
             orientation: None,
             route: None,
+            isolated: false,
             visible,
             duplicate_from: Some(panel_id.to_string()),
         },
@@ -371,6 +405,7 @@ fn enqueue_operation_at(
         target,
         orientation,
         route,
+        isolated,
         visible,
         duplicate_from,
     } = parameters;
@@ -378,6 +413,7 @@ fn enqueue_operation_at(
     super::agent::validate_actor(actor)?;
     validate_target(target.as_deref(), backend)?;
     validate_route(route.as_deref(), target.as_deref(), backend)?;
+    validate_isolated(isolated, target.as_deref(), duplicate_from.as_deref())?;
     if orientation.is_some() && target.is_none() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -445,6 +481,7 @@ fn enqueue_operation_at(
         orientation,
         route,
         duplicate_from,
+        isolated,
         visible,
         requested_at_millis,
         deadline_at_millis: requested_at_millis.saturating_add(timeout_millis),
@@ -753,6 +790,7 @@ mod tests {
             target,
             orientation: Some(browserctl_core::remote::RemoteOrientation::Landscape),
             route: None,
+            isolated: false,
             visible: true,
             duplicate_from: None,
         };
@@ -793,6 +831,7 @@ mod tests {
             target: target.map(str::to_string),
             orientation: None,
             route: Some(route.to_string()),
+            isolated: false,
             visible: true,
             duplicate_from: None,
         };
@@ -833,6 +872,7 @@ mod tests {
                 target: None,
                 orientation: None,
                 route: None,
+                isolated: false,
                 visible: true,
                 duplicate_from: Some("source".into()),
             },
@@ -1140,5 +1180,80 @@ mod tests {
         }))
         .expect("older requests parse");
         assert_eq!(legacy.target, None);
+        assert!(!legacy.isolated);
+    }
+
+    #[test]
+    fn isolated_flag_is_backward_compatible_and_mutually_exclusive_with_target_and_duplicate() {
+        let default_request = BrowserCreateRequest::for_tests("agent");
+        let encoded_default = serde_json::to_value(&default_request).expect("encode default");
+        assert!(
+            encoded_default.get("isolated").is_none(),
+            "isolated=false must be omitted for wire backward compatibility: {encoded_default}"
+        );
+        let decoded_default: BrowserCreateRequest =
+            serde_json::from_value(encoded_default).expect("decode default without isolated");
+        assert!(!decoded_default.isolated);
+
+        let root = root();
+        let identity = AgentIdentity::new("horizon:agent-panel", Some("host-a"));
+        let timeout = Duration::from_secs(30);
+
+        // Mutually exclusive with remote target and duplicate_from.
+        for invalid in [
+            CreateParameters {
+                url: None,
+                backend: None,
+                target: Some("ios_phone".to_string()),
+                orientation: None,
+                route: None,
+                isolated: true,
+                visible: true,
+                duplicate_from: None,
+            },
+            CreateParameters {
+                url: None,
+                backend: None,
+                target: None,
+                orientation: None,
+                route: None,
+                isolated: true,
+                visible: true,
+                duplicate_from: Some("source-panel".to_string()),
+            },
+        ] {
+            assert_eq!(
+                enqueue_operation_at(root.path(), identity, invalid, timeout)
+                    .expect_err("mutually exclusive isolated create")
+                    .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+        }
+
+        // Local isolated create queues, serializes `"isolated": true`, and claims cleanly.
+        let id = enqueue_operation_at(
+            root.path(),
+            identity,
+            CreateParameters {
+                url: Some("https://example.test/".to_string()),
+                backend: Some(BackendKind::ChromiumCdp),
+                target: None,
+                orientation: None,
+                route: None,
+                isolated: true,
+                visible: true,
+                duplicate_from: None,
+            },
+            timeout,
+        )
+        .expect("enqueue isolated local create");
+        let raw_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(request_path(root.path(), &id)).expect("read queued request"))
+                .expect("parse queued json");
+        assert_eq!(raw_json["isolated"], serde_json::json!(true));
+        let claimed = claim_at(root.path(), &id, "horizon:agent-panel", "host-a", 99)
+            .expect("claim")
+            .expect("request");
+        assert!(claimed.isolated);
     }
 }

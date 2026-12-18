@@ -22,6 +22,14 @@ use crate::cdp::parse_devtools_ws_url;
 
 pub(crate) use control::{ChromeProcessControl, ProcessLifecycle, ServiceProcess};
 
+/// Bounded wait for a browser to flush cookies, `SQLite` WAL, `localStorage`, and
+/// `IndexedDB` after an in-band close request (`Browser.close`) before escalating
+/// to `SIGTERM`.
+pub(crate) const GRACEFUL_EXIT_WAIT: Duration = Duration::from_secs(5);
+/// Bounded wait after `SIGTERM` before falling back to `SIGKILL`.
+pub(crate) const GRACEFUL_SIGTERM_WAIT: Duration = Duration::from_secs(2);
+pub(super) const GRACEFUL_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
 pub(super) struct ProcessChild {
     child: Child,
     #[cfg(unix)]
@@ -274,6 +282,59 @@ impl ChromeProcess {
         status
     }
 
+    /// Wait for the browser to exit cleanly after an in-band close request,
+    /// escalate to `SIGTERM` on the browser leader process (so Chromium flushes
+    /// its network/storage services before tearing them down), and fall back to
+    /// `SIGKILL` on the process tree if it still does not exit.
+    ///
+    /// Never holds the child mutex across sleeps so emergency
+    /// [`ChromeProcessControl::terminate`] stays bounded.
+    #[must_use]
+    pub fn graceful_shutdown(&mut self, exit_wait: Duration, sigterm_wait: Duration) -> bool {
+        if self.wait_for_exit(exit_wait) {
+            self.control.clear(&self.child);
+            return true;
+        }
+        if !self.control.is_force_requested() && !sigterm_wait.is_zero() {
+            let signalled = {
+                let child = self.child.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                signal_leader_term(&child)
+            };
+            if signalled && self.wait_for_exit(sigterm_wait) {
+                self.control.clear(&self.child);
+                return true;
+            }
+        }
+        let reaped = self.kill();
+        if reaped {
+            self.control.clear(&self.child);
+        }
+        reaped
+    }
+
+    fn wait_for_exit(&mut self, timeout: Duration) -> bool {
+        if self.child_status().is_some() {
+            return true;
+        }
+        if timeout.is_zero() {
+            return false;
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.control.is_force_requested() {
+                return self.child_status().is_some();
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            std::thread::sleep(remaining.min(GRACEFUL_POLL_INTERVAL));
+            if self.child_status().is_some() {
+                return true;
+            }
+        }
+    }
+
     /// Kill the browser. Chrome's child processes (zygotes, GPU, network
     /// service) exit with their parent; a short reap wait follows.
     #[must_use]
@@ -296,6 +357,21 @@ impl ChromeProcess {
                 tracing::warn!(pid, "failed to kill or reap Chrome: {error}");
                 false
             }
+        }
+    }
+
+    #[cfg(test)]
+    fn from_child_for_test(child: ProcessChild, control: ChromeProcessControl) -> Self {
+        let child = Arc::new(Mutex::new(child));
+        control.register(&child);
+        let (_ws_url_tx, ws_url_rx) = mpsc::channel();
+        Self {
+            child,
+            control,
+            exit_status: None,
+            ws_url_rx,
+            ws_url: None,
+            stderr_tail: Arc::new(Mutex::new(String::new())),
         }
     }
 
@@ -472,7 +548,46 @@ pub(super) fn poll_and_cleanup_exited_tree(
 }
 
 #[cfg(unix)]
-fn cleanup_reaped_process_tree(child: &mut ProcessChild) -> std::io::Result<()> {
+pub(super) fn signal_leader_term(child: &ProcessChild) -> bool {
+    let pid = child.id().to_string();
+    Command::new("/bin/kill")
+        .args(["-TERM", "--", pid.as_str()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[cfg(unix)]
+pub(super) fn signal_process_group_term(child: &mut ProcessChild) -> bool {
+    let process_group = format!("-{}", child.id());
+    let signalled = Command::new("/bin/kill")
+        .args(["-TERM", "--", process_group.as_str()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if signalled {
+        // SIGTERM was delivered to the watchdog in this group as well; reap it
+        // now so process-group liveness polling observes only real descendants.
+        child.stop_watchdog();
+    }
+    signalled
+}
+
+#[cfg(unix)]
+pub(super) fn process_group_alive(pgid: u32) -> bool {
+    let process_group = format!("-{pgid}");
+    Command::new("/bin/kill")
+        .args(["-0", "--", process_group.as_str()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[cfg(unix)]
+pub(super) fn cleanup_reaped_process_tree(child: &mut ProcessChild) -> std::io::Result<()> {
     // This runs immediately after reaping the exact retained child handle.
     // The Unix process group remains addressable while an owned descendant is
     // alive, even after its leader has exited.
@@ -943,5 +1058,115 @@ mod tests {
         let mut headless = Command::new("chrome");
         apply_launch_environment(&mut headless, &launch);
         assert!(headless.get_envs().all(|(key, _)| key != "DISPLAY"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn graceful_shutdown_waits_for_clean_exit_before_sigterm_or_sigkill() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let marker = root.path().join("flushed");
+        let mut command = Command::new("/bin/sh");
+        command.args([
+            "-c",
+            "sleep 0.15; printf 'clean' > \"$1\"",
+            "graceful-clean-test",
+            &marker.display().to_string(),
+        ]);
+        let child = spawn_process(command).expect("spawn child");
+        let control = ChromeProcessControl::default();
+        let mut process = ChromeProcess::from_child_for_test(child, control.clone());
+
+        assert!(process.graceful_shutdown(Duration::from_secs(2), Duration::from_secs(1)));
+        assert!(control.is_reaped());
+        assert_eq!(std::fs::read_to_string(&marker).expect("marker"), "clean");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn graceful_shutdown_escalates_to_leader_sigterm_and_allows_flush() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let ready = root.path().join("ready");
+        let flushed = root.path().join("flushed");
+        let mut command = Command::new("/bin/sh");
+        command.args([
+            "-c",
+            "trap 'sleep 0.15; printf flushed > \"$2\"; exit 0' TERM; printf ready > \"$1\"; while :; do sleep 0.05; done",
+            "graceful-term-test",
+            &ready.display().to_string(),
+            &flushed.display().to_string(),
+        ]);
+        let child = spawn_process(command).expect("spawn child");
+        let control = ChromeProcessControl::default();
+        let mut process = ChromeProcess::from_child_for_test(child, control.clone());
+
+        let ready_deadline = Instant::now() + Duration::from_secs(2);
+        while !ready.is_file() && Instant::now() < ready_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ready.is_file(), "child did not install SIGTERM handler");
+
+        assert!(process.graceful_shutdown(Duration::from_millis(50), Duration::from_secs(2)));
+        assert!(control.is_reaped());
+        assert_eq!(std::fs::read_to_string(&flushed).expect("flushed"), "flushed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn graceful_shutdown_falls_back_to_sigkill_when_sigterm_is_ignored() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let ready = root.path().join("ready");
+        let mut command = Command::new("/bin/sh");
+        command.args([
+            "-c",
+            "trap '' TERM; printf ready > \"$1\"; sleep 30",
+            "graceful-kill-test",
+            &ready.display().to_string(),
+        ]);
+        let child = spawn_process(command).expect("spawn child");
+        let control = ChromeProcessControl::default();
+        let mut process = ChromeProcess::from_child_for_test(child, control.clone());
+
+        let ready_deadline = Instant::now() + Duration::from_secs(2);
+        while !ready.is_file() && Instant::now() < ready_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ready.is_file());
+
+        assert!(process.graceful_shutdown(Duration::from_millis(50), Duration::from_millis(150)));
+        assert!(control.is_reaped());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn emergency_terminate_preempts_graceful_shutdown_without_waiting_for_flush_window() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "sleep 30"]);
+        let child = spawn_process(command).expect("spawn child");
+        let control = ChromeProcessControl::default();
+        let mut process = ChromeProcess::from_child_for_test(child, control.clone());
+
+        let worker_control = control.clone();
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            let started = Instant::now();
+            let reaped = worker_control.terminate(Duration::from_secs(2));
+            (reaped, started.elapsed())
+        });
+
+        let started = Instant::now();
+        assert!(process.graceful_shutdown(Duration::from_secs(10), Duration::from_secs(5)));
+        let graceful_elapsed = started.elapsed();
+        let (terminated, terminate_elapsed) = worker.join().expect("worker");
+
+        assert!(terminated);
+        assert!(
+            terminate_elapsed < Duration::from_secs(1),
+            "terminate took {terminate_elapsed:?}"
+        );
+        assert!(
+            graceful_elapsed < Duration::from_secs(2),
+            "graceful wait was not preempted: {graceful_elapsed:?}"
+        );
+        assert!(control.is_reaped());
     }
 }
