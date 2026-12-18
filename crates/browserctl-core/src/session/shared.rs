@@ -2,10 +2,12 @@
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::cdp::CdpLink;
-use crate::process::{ChromeProcess, ChromeProcessControl, ProcessLifecycle};
+use crate::process::{
+    ChromeProcess, ChromeProcessControl, GRACEFUL_EXIT_WAIT, GRACEFUL_SIGTERM_WAIT, ProcessLifecycle,
+};
 
 /// Host-owned session identity. Clone this handle to open another page in the
 /// same Chromium profile. Each driver still owns its own protocol connection.
@@ -48,21 +50,17 @@ impl SharedState {
         } else {
             None
         };
-        if let Some(link) = connection.or(reconnect.as_mut()) {
+        let close_sent = if let Some(link) = connection.or(reconnect.as_mut()) {
             let _ = link.call_and_drain(Duration::from_secs(1), "Browser.close", &serde_json::json!({}), None);
-        }
-        // Let Chromium flush the profile before using the bounded kill fallback.
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while self
-            .process
-            .as_mut()
-            .is_some_and(|process| process.child_status().is_none())
-            && Instant::now() < deadline
-        {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+            true
+        } else {
+            false
+        };
+        // Give Chromium a bounded flush window after `Browser.close` (and a
+        // `SIGTERM` escalation) before falling back to `SIGKILL`.
+        let exit_wait = if close_sent { GRACEFUL_EXIT_WAIT } else { Duration::ZERO };
         let reaped = match self.process.as_mut() {
-            Some(process) => process.kill(),
+            Some(process) => process.graceful_shutdown(exit_wait, GRACEFUL_SIGTERM_WAIT),
             None => self.control.is_reaped() || self.control.terminate(Duration::from_secs(1)),
         };
         if reaped {
@@ -372,12 +370,15 @@ impl ProcessLifecycle for PageLifecycle {
     }
 
     fn terminate(&self, timeout: Duration) -> bool {
-        let Ok(state) = self.state.try_lock() else {
-            return false;
-        };
         if self.released.load(Ordering::Acquire) {
             return !(self.last_page.load(Ordering::Acquire) || self.drivers.load(Ordering::Acquire) == 0)
                 || self.process.terminate(timeout);
+        }
+        // While the last page or last driver is running graceful shutdown
+        // under `self.state`, emergency termination must still reach the
+        // browser process immediately without blocking on `self.state`.
+        if self.last_page.load(Ordering::Acquire) || self.drivers.load(Ordering::Acquire) == 0 {
+            return self.process.terminate(timeout);
         }
         // A panel's emergency teardown must never kill a sibling's browser.
         let Ok(stops) = self.stops.try_lock() else {
@@ -387,8 +388,13 @@ impl ProcessLifecycle for PageLifecycle {
             .iter()
             .filter_map(Weak::upgrade)
             .all(|stop| stop.load(Ordering::Acquire));
-        (all_stopping || (state.pages == 1 && self.drivers.load(Ordering::Acquire) == 1))
-            && self.process.terminate(timeout)
+        if all_stopping {
+            return self.process.terminate(timeout);
+        }
+        let Ok(state) = self.state.try_lock() else {
+            return false;
+        };
+        state.pages == 1 && self.drivers.load(Ordering::Acquire) == 1 && self.process.terminate(timeout)
     }
 }
 
@@ -449,7 +455,7 @@ impl DriverProcess {
         match self {
             Self::Exclusive(process) => {
                 let _ = link.call_and_drain(Duration::from_secs(1), "Browser.close", &serde_json::json!({}), None);
-                let _ = process.kill();
+                let _ = process.graceful_shutdown(GRACEFUL_EXIT_WAIT, GRACEFUL_SIGTERM_WAIT);
             }
             Self::Shared(page) => {
                 page.release(Some((link, target)));
