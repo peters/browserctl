@@ -67,7 +67,7 @@ where
             )));
         }
     };
-    let mut completion = Box::pin(async move {
+    let mut completion = std::pin::pin!(async move {
         match receiver.await {
             Ok(result) => WorkerCompletion::Completed(result),
             Err(error) => {

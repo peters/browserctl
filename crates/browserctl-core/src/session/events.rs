@@ -142,6 +142,9 @@ impl DriverState {
             }
             return;
         }
+        if self.handle_field_focus_response(id, result.as_ref(), frame_slot, event_tx) {
+            return;
+        }
         if let Some((_, captured)) = self.viewport_capture.filter(|(request, _)| *request == id) {
             self.viewport_capture = None;
             if let Some(error) = error {

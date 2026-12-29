@@ -28,6 +28,7 @@ mod clipboard;
 mod command_queue;
 mod commands;
 mod events;
+mod field_focus;
 mod file_chooser;
 pub(crate) mod file_drop;
 mod handle;
@@ -493,6 +494,7 @@ fn run_loop(
         // 3d. Keep the native-scrollbar hit-test geometry warm without ever
         //     blocking the input path on a CDP roundtrip.
         state.tick_scrollbar_layout(link);
+        state.tick_field_focus(link);
 
         // 4. Backoff-retried screencast restart / re-attach.
         state.pending_restart_tick(link, event_tx, frame_slot);
@@ -576,6 +578,7 @@ struct DriverState {
     /// engine-owned scroll interaction until the matching release.
     vertical_scrollbar_drag: Option<VerticalScrollbarDrag>,
     scrollbar_layout: ScrollbarLayoutCache,
+    field_focus: field_focus::FieldFocusState,
     /// First visually meaningful command waiting for a published frame.
     /// Additional commands coalesce into the same sample until pixels arrive.
     interaction_started_at: Option<Instant>,
@@ -665,6 +668,7 @@ impl DriverState {
             viewport_capture: None,
             vertical_scrollbar_drag: None,
             scrollbar_layout: ScrollbarLayoutCache::new(),
+            field_focus: field_focus::FieldFocusState::default(),
             interaction_started_at: None,
             retain_frame_during_navigation: false,
             navigation_failed: false,

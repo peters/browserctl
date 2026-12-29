@@ -263,6 +263,7 @@ impl DriverState {
             self.request_clipboard_text(link);
         }
         let refresh_scrollbar_layout = matches!(input, BrowserInput::Wheel { .. });
+        let may_move_focus = matches!(input, BrowserInput::MouseRelease { .. } | BrowserInput::KeyDown { .. });
         let probe_input = input.clone();
         let (method, params) = input.cdp();
         let session = self.session_id.clone().ok_or_else(|| {
@@ -287,6 +288,9 @@ impl DriverState {
         }
         if refresh_scrollbar_layout {
             self.schedule_scrollbar_layout_refresh(SCROLLBAR_LAYOUT_RETRY_DELAY);
+        }
+        if may_move_focus {
+            self.schedule_field_focus();
         }
         Ok(false)
     }
@@ -419,6 +423,7 @@ impl DriverState {
         self.scrollbar_layout.request_id = None;
         self.scrollbar_layout.refresh_at = Some(Instant::now());
         Self::clear_published_scrollbar(&self.config.frame_slot, event_tx);
+        self.reset_field_focus(event_tx);
         self.dismiss_native_select(event_tx);
     }
 
@@ -516,6 +521,7 @@ impl DriverState {
         // height changes that leave scrollY unchanged. Refresh layout metrics
         // on that cadence so the overlay and hit box follow content size.
         self.schedule_scrollbar_layout_refresh(SCROLLBAR_LAYOUT_RETRY_DELAY);
+        self.schedule_field_focus();
     }
 
     fn set_viewport(
@@ -765,7 +771,7 @@ impl DriverState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     use std::sync::mpsc;
@@ -776,7 +782,7 @@ mod tests {
 
     use super::DriverState;
 
-    fn driver_state() -> DriverState {
+    pub(in crate::session) fn driver_state() -> DriverState {
         DriverState::new(
             &BrowserSessionConfig {
                 browser: BrowserConfig::default(),
@@ -796,7 +802,7 @@ mod tests {
         )
     }
 
-    fn test_events() -> BrowserEventSender {
+    pub(in crate::session) fn test_events() -> BrowserEventSender {
         let (tx, _rx) = mpsc::channel();
         BrowserEventSender {
             tx,

@@ -5,7 +5,7 @@ use std::time::Instant;
 use serde_json::json;
 
 use crate::page_scroll::{VerticalScrollbarDrag, VerticalScrollbarPress};
-use crate::{BrowserButton, BrowserInput, PageScrollState};
+use crate::{BrowserButton, BrowserInput, FieldFocus, PageScrollState};
 
 use super::Driver;
 
@@ -27,6 +27,7 @@ impl State {
     pub(super) fn reset(&mut self, frame_slot: &crate::frames::FrameSlot) {
         *self = Self::new();
         let _ = frame_slot.clear_page_scroll_state();
+        let _ = frame_slot.publish_field_focus(FieldFocus::None);
     }
 
     pub(super) fn sample(&mut self, state: PageScrollState) {
@@ -37,7 +38,8 @@ impl State {
     pub(super) fn clear_sampled(&mut self, frame_slot: &crate::frames::FrameSlot) -> bool {
         self.page = None;
         self.gesture = None;
-        frame_slot.clear_page_scroll_state()
+        let focus_changed = frame_slot.publish_field_focus(FieldFocus::None);
+        frame_slot.clear_page_scroll_state() || focus_changed
     }
 }
 

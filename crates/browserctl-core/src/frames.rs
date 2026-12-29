@@ -14,6 +14,7 @@ const MAX_TEACH_FINGERPRINTS: usize = 32;
 use base64::Engine;
 use zune_jpeg::JpegDecoder;
 
+use crate::field_focus::FieldFocus;
 use crate::native_select::NativeSelectPopup;
 use crate::page_scroll::NestedScrollbar;
 
@@ -122,6 +123,7 @@ pub struct FrameSlotInner {
     data: Option<Arc<FrameData>>,
     page_scroll_state: Option<PageScrollState>,
     nested_scrollbars: Arc<[NestedScrollbar]>,
+    field_focus: FieldFocus,
     native_select_popup: Option<Arc<NativeSelectPopup>>,
     /// Reused base64 decode target for both screencast and screenshot frames.
     encoded_buffer: Vec<u8>,
@@ -446,6 +448,7 @@ impl FrameSlot {
         }
         inner.page_scroll_state = None;
         inner.nested_scrollbars = Arc::default();
+        inner.field_focus = FieldFocus::None;
         inner.native_select_popup = None;
     }
 
@@ -472,6 +475,21 @@ impl FrameSlot {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .page_scroll_state
+    }
+
+    /// Kind of the focused field, so a host can hide a password that a person
+    /// types in an entry field of the host.
+    #[must_use]
+    pub fn field_focus(&self) -> FieldFocus {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .field_focus
+    }
+
+    pub(crate) fn publish_field_focus(&self, focus: FieldFocus) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::replace(&mut inner.field_focus, focus) != focus
     }
 
     pub(crate) fn publish_page_scroll_state(&self, state: PageScrollState) -> bool {
@@ -898,6 +916,17 @@ mod tests {
         slot.clear();
         assert!(slot.page_scroll_state().is_none());
         assert!(slot.native_select_popup().is_none());
+    }
+
+    #[test]
+    fn field_focus_reports_changes_and_clears_with_its_session_frame() {
+        let slot = FrameSlot::new();
+        assert_eq!(slot.field_focus(), FieldFocus::None);
+        assert!(slot.publish_field_focus(FieldFocus::Password));
+        assert!(!slot.publish_field_focus(FieldFocus::Password));
+        assert_eq!(slot.field_focus(), FieldFocus::Password);
+        slot.clear();
+        assert_eq!(slot.field_focus(), FieldFocus::None);
     }
 
     #[test]
