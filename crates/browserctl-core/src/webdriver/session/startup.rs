@@ -246,9 +246,9 @@ pub(super) fn establish_bidi(
     // page commands exist. Repeating that session-global switch here is refused.
     let native_flag_cleared = if host.native_automation_flag_cleared() {
         true
-    } else if shared {
+    } else if shared || !firefox_attempts_native_flag_clear(&config.browser, firefox_bidi) {
         false
-    } else if firefox_attempts_native_flag_clear(&config.browser, firefox_bidi) {
+    } else {
         match clear_firefox_native_automation_flag(host.transport(), session_id) {
             FirefoxNativeFlagClear::Cleared => true,
             FirefoxNativeFlagClear::Unavailable(error) => {
@@ -260,8 +260,6 @@ pub(super) fn establish_bidi(
                 return Err(error);
             }
         }
-    } else {
-        false
     };
     if shared && let Some(link) = bidi.as_mut() {
         super::bidi::subscribe_shared_page(link, host, config.browser.automation_disclosure, native_flag_cleared)?;

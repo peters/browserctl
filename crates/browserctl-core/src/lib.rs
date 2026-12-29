@@ -17,6 +17,7 @@ mod downloads;
 mod egress;
 mod error;
 mod evaluation;
+mod field_focus;
 mod file_chooser;
 pub mod frames;
 mod graphics;
@@ -73,6 +74,7 @@ pub use coordination::{
 pub use disclosure::{AutomationDisclosurePolicy, AutomationDisclosureStatus};
 pub use egress::{Egress, EgressError};
 pub use error::BrowserError;
+pub use field_focus::FieldFocus;
 pub use frames::{FrameData, FrameMetrics, FrameSlot, PageScrollState, TeachObservation};
 pub use graphics::{GraphicsRenderer, GraphicsRendererKind, MAX_GRAPHICS_STRING_CHARS};
 pub use input::{BrowserButton, BrowserEditCommand, BrowserInput, BrowserKey, BrowserKeyChord, BrowserModifiers};

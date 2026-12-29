@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::frames::FrameSlot;
 use crate::session::{BrowserEventSender, publish_frame};
-use crate::{NestedScrollbar, PageScrollState};
+use crate::{FieldFocus, NestedScrollbar, PageScrollState};
 
 use super::{Driver, webdriver_value};
 
@@ -17,7 +17,12 @@ pub(super) const ACTIVE_FRAME_INTERVAL: Duration = Duration::from_millis(33);
 pub(super) const ACTIVE_WINDOW: Duration = Duration::from_millis(900);
 pub(super) const STATIC_CONFIRMATIONS: u8 = 3;
 pub(super) const SCROLL_STATE_INTERVAL: Duration = Duration::from_millis(100);
-pub(super) const PAGE_SCROLL_STATE_SCRIPT: &str = include_str!("page_scroll_state.js");
+pub(super) const PAGE_SCROLL_STATE_SCRIPT: &str = concat!(
+    "const fieldFocus = ",
+    include_str!("../../field_focus.js"),
+    ";\n",
+    include_str!("page_scroll_state.js")
+);
 
 #[derive(serde::Deserialize)]
 struct ScrollSample {
@@ -25,6 +30,8 @@ struct ScrollSample {
     page: PageScrollState,
     #[serde(default, deserialize_with = "valid_nested_scrollbars")]
     nested: Vec<NestedScrollbar>,
+    #[serde(default)]
+    field_focus: Value,
 }
 
 /// One malformed container must not discard the root page sample.
@@ -230,7 +237,8 @@ impl Driver {
         };
         self.scrollbar.sample(sample.page);
         let page_changed = frame_slot.publish_page_scroll_state(sample.page);
-        frame_slot.publish_nested_scrollbars(sample.nested) || page_changed
+        let focus_changed = frame_slot.publish_field_focus(FieldFocus::from_page_value(&sample.field_focus));
+        frame_slot.publish_nested_scrollbars(sample.nested) || page_changed || focus_changed
     }
 }
 

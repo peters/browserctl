@@ -115,12 +115,7 @@ pub fn serve(target: &str, profile: Option<&str>) -> Result<(), RemoteBridgeErro
     };
     let stdin = io::stdin();
     let forwarded = channel.take_input().map_or(Ok(()), |server| {
-        relay::forward_requests(
-            io::BufReader::new(stdin.lock()),
-            server,
-            &mut SharedOut::new(&output),
-            &relay,
-        )
+        relay::forward_requests(stdin.lock(), server, &mut SharedOut::new(&output), &relay)
     });
     let status = channel.wait();
     let answered = responses.join().unwrap_or(Ok(()));

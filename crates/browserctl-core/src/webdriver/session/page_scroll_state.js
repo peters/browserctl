@@ -132,5 +132,6 @@ return {
     viewport_width: width, viewport_height: height,
     client_width: document.documentElement.clientWidth, client_height: document.documentElement.clientHeight,
     content_width: root.scrollWidth, content_height: root.scrollHeight,
+    field_focus: fieldFocus,
     nested: nested.filter(bar => Object.values(bar).every(Number.isFinite)),
 };
