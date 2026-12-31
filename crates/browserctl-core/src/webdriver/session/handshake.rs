@@ -87,6 +87,11 @@ pub(super) fn new_session_capabilities(
                     "widget.gtk.overlay-scrollbars.enabled": false,
                     "ui.useOverlayScrollbars": 0,
                     "remote.bidi.dismiss_file_pickers.enabled": manual_file_chooser,
+                    // Dispatch BiDi mouse and wheel actions through the parent
+                    // process widget path so top-level viewport coordinates hit
+                    // out-of-process cross-origin frames under Fission.
+                    "remote.events.async.mouse.enabled": true,
+                    "remote.events.async.wheel.enabled": true,
                     // Save every download of this panel into the panel folder
                     // without a prompt. Firefox otherwise asks a person, and a
                     // headless or unattended panel then saves nothing.

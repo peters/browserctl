@@ -5,9 +5,64 @@ use crate::{BrowserButton, BrowserInput, BrowserKey, BrowserModifiers};
 #[derive(Default)]
 pub(super) struct ActionState {
     modifiers: BrowserModifiers,
+    pointer_modifiers: BrowserModifiers,
+    keyboard_context: Option<String>,
+    top_context: Option<String>,
+    down_keys: Vec<BrowserKey>,
 }
 
 impl ActionState {
+    pub(super) fn keyboard_context(&self) -> Option<&str> {
+        self.keyboard_context.as_deref()
+    }
+
+    pub(super) fn has_down_keys(&self) -> bool {
+        !self.down_keys.is_empty()
+    }
+
+    pub(super) fn has_held_keyboard_state(&self) -> bool {
+        self.modifiers != BrowserModifiers::none() || !self.down_keys.is_empty()
+    }
+
+    pub(super) fn note_key_down(&mut self, key: BrowserKey) {
+        if !self.down_keys.contains(&key) {
+            self.down_keys.push(key);
+        }
+    }
+
+    pub(super) fn note_key_up(&mut self, key: BrowserKey) {
+        self.down_keys.retain(|held| *held != key);
+    }
+
+    pub(super) fn set_top_context(&mut self, top: Option<&str>) {
+        self.top_context = top.map(str::to_owned);
+    }
+
+    pub(super) fn set_keyboard_context(&mut self, context: &str, reset_keyboard: bool) {
+        if reset_keyboard {
+            self.modifiers = BrowserModifiers::none();
+            self.down_keys.clear();
+        } else if self.top_context.as_deref() == Some(context) {
+            self.modifiers = self.pointer_modifiers;
+        }
+        self.keyboard_context = Some(context.to_string());
+    }
+
+    pub(super) fn clear_active_context(&mut self) {
+        self.keyboard_context = None;
+        self.top_context = None;
+        self.down_keys.clear();
+        self.modifiers = BrowserModifiers::none();
+        self.pointer_modifiers = BrowserModifiers::none();
+    }
+
+    fn keyboard_shares_top_context(&self) -> bool {
+        match (&self.keyboard_context, &self.top_context) {
+            (Some(keyboard), Some(top)) => keyboard == top,
+            _ => true,
+        }
+    }
+
     pub(super) fn payload(&mut self, input: BrowserInput) -> Value {
         let mut sources = Vec::new();
         match input {
@@ -74,7 +129,7 @@ impl ActionState {
             } => {
                 let mut actions = modifier_transitions(self.modifiers, modifiers);
                 actions.push(json!({ "type": "keyDown", "value": key_value(key, text.as_deref()) }));
-                self.modifiers = modifiers;
+                self.set_keyboard_modifiers(modifiers);
                 sources.push(key_source(actions));
             }
             BrowserInput::KeyUp {
@@ -82,12 +137,12 @@ impl ActionState {
             } => {
                 let mut actions = vec![json!({ "type": "keyUp", "value": key_value(key, text.as_deref()) })];
                 actions.extend(modifier_transitions(self.modifiers, modifiers));
-                self.modifiers = modifiers;
+                self.set_keyboard_modifiers(modifiers);
                 sources.push(key_source(actions));
             }
             BrowserInput::InsertText { text } => {
                 let mut actions = modifier_transitions(self.modifiers, BrowserModifiers::none());
-                self.modifiers = BrowserModifiers::none();
+                self.set_keyboard_modifiers(BrowserModifiers::none());
                 actions.extend(text.chars().flat_map(|character| {
                     let value = character.to_string();
                     [
@@ -142,10 +197,25 @@ impl ActionState {
     }
 
     fn push_modifier_source(&mut self, modifiers: BrowserModifiers, sources: &mut Vec<Value>) {
-        let actions = modifier_transitions(self.modifiers, modifiers);
-        self.modifiers = modifiers;
+        let from = if self.keyboard_shares_top_context() {
+            self.modifiers
+        } else {
+            self.pointer_modifiers
+        };
+        let actions = modifier_transitions(from, modifiers);
+        self.pointer_modifiers = modifiers;
+        if self.keyboard_shares_top_context() {
+            self.modifiers = modifiers;
+        }
         if !actions.is_empty() {
             sources.push(key_source(actions));
+        }
+    }
+
+    fn set_keyboard_modifiers(&mut self, modifiers: BrowserModifiers) {
+        self.modifiers = modifiers;
+        if self.keyboard_shares_top_context() {
+            self.pointer_modifiers = modifiers;
         }
     }
 }
@@ -332,5 +402,36 @@ mod tests {
             assert_eq!(actions.len(), 1);
             assert_eq!(actions[0]["type"], expected);
         }
+    }
+
+    #[test]
+    fn keyboard_context_tracks_held_keys_and_modifiers_across_switches() {
+        let mut state = ActionState::default();
+        assert!(!state.has_held_keyboard_state());
+        state.set_top_context(Some("top"));
+        state.set_keyboard_context("top", false);
+        assert_eq!(state.keyboard_context(), Some("top"));
+
+        state.note_key_down(BrowserKey::Char('a'));
+        assert!(state.has_down_keys());
+        assert!(state.has_held_keyboard_state());
+        state.note_key_up(BrowserKey::Char('a'));
+        assert!(!state.has_down_keys());
+
+        let _ = state.payload(BrowserInput::KeyDown {
+            physical_key: Some(BrowserKey::Char('a')),
+            key: BrowserKey::Char('A'),
+            text: Some("A".to_string()),
+            modifiers: BrowserModifiers {
+                shift: true,
+                ..BrowserModifiers::none()
+            },
+            repeat: false,
+            edit_command: None,
+        });
+        assert!(state.has_held_keyboard_state());
+        state.set_keyboard_context("child", true);
+        assert_eq!(state.keyboard_context(), Some("child"));
+        assert!(!state.has_held_keyboard_state());
     }
 }

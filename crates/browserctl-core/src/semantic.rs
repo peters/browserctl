@@ -510,6 +510,7 @@ pub(crate) fn focused_document_expression() -> &'static str {
         return {
             focused: document.hasFocus(),
             activeIsFrame: tag === 'IFRAME' || tag === 'FRAME',
+            hasActiveElement: Boolean(active && tag !== 'BODY' && tag !== 'HTML'),
         };
     })()"
 }

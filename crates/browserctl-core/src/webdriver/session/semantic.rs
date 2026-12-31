@@ -419,6 +419,7 @@ impl Driver {
         if self.safari.is_some() {
             return self.perform_safari_click(x, y, count, event_tx);
         }
+        self.actions.set_top_context(self.context_id.as_deref());
         let mut payload = self
             .actions
             .click_payload(x, y, BrowserButton::Left, count, BrowserModifiers::none());
