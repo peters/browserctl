@@ -134,11 +134,18 @@ impl SharedBrowserSession {
         hide_native_window: bool,
         stop: &AtomicBool,
         panel_control: &ChromeProcessControl,
-    ) -> Result<Option<(DriverProcess, String)>, String> {
+    ) -> Result<Option<(DriverProcess, String, bool)>, String> {
         self.pin_launch(launch, hide_native_window)?;
-        self.acquire_with(stop, panel_control, |control| {
-            super::startup::start_chrome(launch, stop, control)
-        })
+        let mut started_with_auto_vulkan = false;
+        let acquired = self.acquire_with(stop, panel_control, |control| {
+            super::startup::start_chrome(launch, stop, control).map(|started| {
+                started.map(|(process, endpoint, auto_vulkan)| {
+                    started_with_auto_vulkan = auto_vulkan;
+                    (process, endpoint)
+                })
+            })
+        })?;
+        Ok(acquired.map(|(process, endpoint)| (process, endpoint, started_with_auto_vulkan)))
     }
 
     fn pin_launch(&self, launch: &crate::process::ChromeLaunch, hide_native_window: bool) -> Result<(), String> {
@@ -321,6 +328,23 @@ impl PageLifecycle {
         self.released.store(true, Ordering::Release);
         reaped
     }
+
+    fn retire_if_sole_driver(&self, link: &mut CdpLink) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.released.load(Ordering::Acquire) || state.pages != 1 || self.drivers.load(Ordering::Acquire) != 1 {
+            return false;
+        }
+        self.closing.store(true, Ordering::Release);
+        self.last_page.store(true, Ordering::Release);
+        self.target
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        state.pages = 0;
+        let reaped = state.close_browser(Some(link));
+        self.released.store(true, Ordering::Release);
+        reaped
+    }
 }
 
 fn close_target(link: &mut CdpLink, target: &str) -> bool {
@@ -460,6 +484,16 @@ impl DriverProcess {
             Self::Shared(page) => {
                 page.release(Some((link, target)));
             }
+        }
+    }
+
+    pub(super) fn retire_for_startup_fallback(&mut self, link: &mut CdpLink) -> bool {
+        match self {
+            Self::Exclusive(process) => {
+                let _ = link.call_and_drain(Duration::from_secs(1), "Browser.close", &serde_json::json!({}), None);
+                process.graceful_shutdown(GRACEFUL_EXIT_WAIT, GRACEFUL_SIGTERM_WAIT)
+            }
+            Self::Shared(page) => page.retire_if_sole_driver(link),
         }
     }
 

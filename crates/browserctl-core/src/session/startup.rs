@@ -106,55 +106,135 @@ fn initialize_driver(
         let _ = event_tx.send(BrowserEvent::Stopped { code: None });
         return None;
     }
-    let started = if let Some(group) = group {
-        launch.profile_dir = profile_dir(&config.browser, group.profile_id());
-        group.acquire(
-            &launch,
-            config.browser.hide_native_window,
-            stop_requested,
-            process_control,
-        )
-    } else {
-        start_chrome(&launch, stop_requested, process_control)
-            .map(|connection| connection.map(|(process, endpoint)| (DriverProcess::Exclusive(process), endpoint)))
-    };
-    let (mut chrome, ws_url) = match started {
-        Ok(Some(connection)) => connection,
-        Ok(None) => {
-            let _ = event_tx.send(BrowserEvent::Stopped { code: None });
-            return None;
-        }
-        Err(message) => {
-            let _ = event_tx.send(BrowserEvent::Warning(message));
-            let _ = event_tx.send(BrowserEvent::Stopped { code: None });
-            return None;
-        }
-    };
-    if cancel_startup_if_requested(stop_requested, &mut chrome, event_tx) {
-        return None;
-    }
-    let link = match CdpLink::connect(&ws_url) {
-        Ok(link) => link,
-        Err(error) => {
-            let _ = event_tx.send(BrowserEvent::Warning(format!("CDP connect failed: {error}")));
-            let _ = chrome.kill();
-            let _ = event_tx.send(BrowserEvent::Stopped { code: None });
-            return None;
-        }
-    };
-    if cancel_startup_if_requested(stop_requested, &mut chrome, event_tx) {
-        return None;
-    }
     // A panel that shares a browser profile shares its download folder too:
     // the folder is one browser-wide setting, and the profile is the unit
     // that already names the shared identity.
     let downloads_dir = config
         .browser
         .downloads_dir(group.map_or(config.panel_local_id.as_str(), SharedBrowserSession::profile_id));
-    initialize_target(config, event_tx, stop_requested, chrome, link, ws_url, &downloads_dir)
+    if let Some(group) = group {
+        launch.profile_dir = profile_dir(&config.browser, group.profile_id());
+    }
+    for _ in 0..2 {
+        if stop_requested.load(Ordering::Acquire) {
+            let _ = event_tx.send(BrowserEvent::Stopped { code: None });
+            return None;
+        }
+        let started = if let Some(group) = group {
+            group.acquire(
+                &launch,
+                config.browser.hide_native_window,
+                stop_requested,
+                process_control,
+            )
+        } else {
+            start_chrome(&launch, stop_requested, process_control).map(|connection| {
+                connection
+                    .map(|(process, endpoint, auto_vulkan)| (DriverProcess::Exclusive(process), endpoint, auto_vulkan))
+            })
+        };
+        let (mut chrome, ws_url, auto_vulkan) = match started {
+            Ok(Some(connection)) => connection,
+            Ok(None) => {
+                let _ = event_tx.send(BrowserEvent::Stopped { code: None });
+                return None;
+            }
+            Err(message) => {
+                let _ = event_tx.send(BrowserEvent::Warning(message));
+                let _ = event_tx.send(BrowserEvent::Stopped { code: None });
+                return None;
+            }
+        };
+        if cancel_startup_if_requested(stop_requested, &mut chrome, event_tx) {
+            return None;
+        }
+        let link = match CdpLink::connect(&ws_url) {
+            Ok(link) => link,
+            Err(error) => {
+                if auto_vulkan && !stop_requested.load(Ordering::Acquire) && chrome.kill() {
+                    disable_auto_headless_vulkan();
+                    tracing::warn!(
+                        target: "browser",
+                        "CDP connect failed after automatic headless Vulkan startup ({error}); retrying with software WebGL"
+                    );
+                    continue;
+                }
+                let _ = event_tx.send(BrowserEvent::Warning(format!("CDP connect failed: {error}")));
+                let _ = chrome.kill();
+                let _ = event_tx.send(BrowserEvent::Stopped { code: None });
+                return None;
+            }
+        };
+        if cancel_startup_if_requested(stop_requested, &mut chrome, event_tx) {
+            return None;
+        }
+        let mut connection = initialize_target(config, event_tx, stop_requested, chrome, link, ws_url, &downloads_dir)?;
+        if auto_vulkan
+            && connection.graphics_renderer.kind == crate::GraphicsRendererKind::Unavailable
+            && !stop_requested.load(Ordering::Acquire)
+        {
+            disable_auto_headless_vulkan();
+            if connection.chrome.retire_for_startup_fallback(&mut connection.link) {
+                tracing::warn!(
+                    target: "browser",
+                    "headless Chromium Vulkan GPU reported WebGL unavailable; restarting with software WebGL fallback"
+                );
+                continue;
+            }
+        }
+        return Some(connection);
+    }
+    None
 }
 
 pub(super) fn start_chrome(
+    launch: &crate::process::ChromeLaunch,
+    stop_requested: &AtomicBool,
+    process_control: &ChromeProcessControl,
+) -> Result<Option<(ChromeProcess, String, bool)>, String> {
+    let (effective, auto_vulkan) = effective_chrome_launch(launch, true);
+    match start_chrome_once(&effective, stop_requested, process_control) {
+        Ok(Some((chrome, url))) => Ok(Some((chrome, url, auto_vulkan))),
+        Ok(None) => Ok(None),
+        Err(error) if auto_vulkan && !stop_requested.load(Ordering::Acquire) => {
+            disable_auto_headless_vulkan();
+            tracing::warn!(
+                target: "browser",
+                "headless Chromium Vulkan GPU startup failed ({error}); retrying with software WebGL fallback"
+            );
+            let (fallback, _) = effective_chrome_launch(launch, false);
+            start_chrome_once(&fallback, stop_requested, process_control)
+                .map(|started| started.map(|(chrome, url)| (chrome, url, false)))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn effective_chrome_launch(
+    launch: &crate::process::ChromeLaunch,
+    allow_auto_vulkan: bool,
+) -> (crate::process::ChromeLaunch, bool) {
+    let mut effective = launch.clone();
+    #[cfg(target_os = "linux")]
+    let auto_vulkan = crate::process::linux_gpu::prepare_chromium_extra_args(
+        &mut effective.extra_args,
+        effective.headless,
+        allow_auto_vulkan,
+    );
+    #[cfg(not(target_os = "linux"))]
+    let auto_vulkan = {
+        let _ = allow_auto_vulkan;
+        false
+    };
+    (effective, auto_vulkan)
+}
+
+fn disable_auto_headless_vulkan() {
+    #[cfg(target_os = "linux")]
+    crate::process::linux_gpu::disable_auto_vulkan_after_failure();
+}
+
+fn start_chrome_once(
     launch: &crate::process::ChromeLaunch,
     stop_requested: &AtomicBool,
     process_control: &ChromeProcessControl,

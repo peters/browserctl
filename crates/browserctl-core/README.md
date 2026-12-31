@@ -35,7 +35,12 @@ multiple concurrent sessions.
 `AutomationDisclosurePolicy::MinimizeCommonSignals`. A local Linux Firefox
 launch with `private_x11_display` starts one private `Xvfb` server for the
 process when `Xvfb` is installed. The server uses a private wildcard cookie
-file and passes its display and authority only to the browser child. Chromium avoids
+file and passes its display and authority only to the browser child. A local
+headless Linux Chromium launch probes on the driver worker thread for an
+accessible hardware GPU device, `libvulkan.so.1`, and a non-software Vulkan ICD
+manifest, enabling Vulkan ANGLE hardware acceleration when available and
+keeping the `--enable-unsafe-swiftshader` software WebGL fallback when no
+hardware GPU or Vulkan driver is usable. Chromium avoids
 automation-only launch switches, suppresses Blink's standard automation flag,
 and removes only the `HeadlessChrome` user-agent token and Client Hint brand
 while preserving Chromium-owned platform, architecture, versions, and GREASE

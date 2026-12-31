@@ -2,6 +2,8 @@
 
 mod control;
 #[cfg(target_os = "linux")]
+pub(crate) mod linux_gpu;
+#[cfg(target_os = "linux")]
 mod locale;
 #[cfg(unix)]
 mod parent_death;
@@ -121,6 +123,7 @@ pub const BINARY_CANDIDATES: &[&str] = &[
 ];
 
 /// Parameters for launching one Chrome instance.
+#[derive(Clone)]
 pub struct ChromeLaunch {
     /// Executable to run (absolute path or bare name resolved on PATH).
     pub command: String,
