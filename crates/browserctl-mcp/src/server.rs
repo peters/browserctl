@@ -526,7 +526,7 @@ impl HorizonBrowserMcp {
 
     #[tool(
         name = "browser_handoff",
-        description = "Requires the advertised handoff capability. Remote sessions return unsupported_backend without starting a handoff or wait; manual remote steering is unsupported. For supported local sessions, pause page actions and ask the user to steer in a progress message, then keep this turn active awaiting this tool until they select Done — hand back to agent. Omit timeout_millis for the default 15-minute human wait; do not substitute a 60000 ms page-action timeout. If the client yields a running invocation, keep awaiting that same invocation. Never end the turn with a final waiting message. On timeout, inspect browser_panel once: if handoff_pending is true, call browser_handoff again with resume_request_id from the timeout and the default timeout; if handoff completed, take a fresh snapshot and continue. Also take a fresh snapshot when this tool returns handoff_pending=false. Stop on explicit cancellation, panel closure, lost ownership, or an unrecoverable connection failure. Do not poll browser_list. timeout_millis is 1000-3600000 (default 900000); explicit short waits remain available for scripts/tests. Set wait=false only for an explicitly nonblocking script."
+        description = "Requires the advertised handoff capability. Remote sessions return unsupported_backend without starting a handoff or wait; manual remote steering is unsupported. For supported local sessions, pause page actions and ask the user to steer in a progress message, then keep this turn active awaiting this tool until they select Done — hand back to agent. Omit timeout_millis for the default 15-minute human wait; do not substitute a 60000 ms page-action timeout. If the client yields a running invocation, keep awaiting that same invocation. Never end the turn with a final waiting message. On timeout, inspect browser_panel once: if handoff_pending is true, call browser_handoff again with resume_request_id from the timeout and the default timeout; if handoff completed, take a fresh snapshot and continue. If you stopped waiting and browser_panel shows handoff_pending=true with no mirror field and user_active=false, pass cancel=true (optionally with resume_request_id) to end the abandoned handoff while keeping the panel and its session; cancel=true is refused with handoff_active while any mirrored device watches or user_active is true. Also take a fresh snapshot when this tool returns handoff_pending=false. Stop on explicit cancellation, panel closure, lost ownership, or an unrecoverable connection failure. Do not poll browser_list. timeout_millis is 1000-3600000 (default 900000); explicit short waits remain available for scripts/tests. Set wait=false only for an explicitly nonblocking script."
     )]
     async fn browser_handoff(
         &self,
@@ -536,10 +536,11 @@ impl HorizonBrowserMcp {
             .controller
             .request_handoff(
                 &input.panel_id,
-                &input.reason,
+                input.reason.as_deref(),
                 input.wait.unwrap_or(true),
                 input.timeout_millis,
                 input.resume_request_id.as_deref(),
+                input.cancel.unwrap_or(false),
             )
             .await
             .map_err(|error| error.to_string())?;

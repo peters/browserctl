@@ -251,7 +251,10 @@ fn initialize_target(
         return None;
     }
     let background = config.browser.background_windows && !config.browser.headless;
-    let Some(target_id) = existing_target.or_else(|| create_page_target(&mut link, stop_requested, background)) else {
+    let new_window = chrome.is_shared() || background;
+    let Some(target_id) =
+        existing_target.or_else(|| create_page_target(&mut link, stop_requested, new_window, background))
+    else {
         if cancel_startup_if_requested(stop_requested, &mut chrome, event_tx) {
             return None;
         }
@@ -656,11 +659,20 @@ fn first_available_page_target_id(targets: &[serde_json::Value]) -> Option<&str>
         .and_then(serde_json::Value::as_str)
 }
 
-/// Create a fresh page target as a fallback (browser opened without one).
-/// `background` opens it in its own window that does not take the focus.
-pub(super) fn create_page_target(link: &mut CdpLink, stop_requested: &AtomicBool, background: bool) -> Option<String> {
+/// Create a fresh page target when no startup page is available.
+/// `new_window` gives the target its own browser window so shared-profile
+/// siblings never push earlier panels into hidden background tabs;
+/// `background` also prevents a headed window from taking desktop focus.
+pub(super) fn create_page_target(
+    link: &mut CdpLink,
+    stop_requested: &AtomicBool,
+    new_window: bool,
+    background: bool,
+) -> Option<String> {
     let params = if background {
         serde_json::json!({ "url": "about:blank", "newWindow": true, "background": true })
+    } else if new_window {
+        serde_json::json!({ "url": "about:blank", "newWindow": true })
     } else {
         serde_json::json!({ "url": "about:blank" })
     };

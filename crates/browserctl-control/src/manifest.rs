@@ -52,7 +52,9 @@ pub mod screenshot;
 mod visibility;
 mod workspace;
 
-pub use agent::{claim, enqueue_action, heartbeat, release, request_handoff, resume_handoff};
+pub use agent::{
+    cancel_handoff, claim, enqueue_action, heartbeat, release, request_handoff, resume_handoff, validate_handoff_reason,
+};
 pub use audit::{
     AuditJournal, AuditPage, AuditPageRequest, DEFAULT_AUDIT_PAGE_LIMIT, MAX_AUDIT_PAGE_LIMIT, audit_path_for_root,
     default_audit_path, page_audit, read_audit, read_audit_journal,

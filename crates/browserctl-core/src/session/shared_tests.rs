@@ -533,6 +533,36 @@ fn a_background_claim_opens_the_page_in_its_own_window_that_takes_no_focus() {
 }
 
 #[test]
+fn shared_sibling_target_creation_requests_a_new_window() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("fixture");
+    let address = listener.local_addr().expect("address");
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("connect");
+        stream.set_read_timeout(Some(Duration::from_secs(3))).expect("timeout");
+        let mut socket = tungstenite::accept(stream).expect("handshake");
+        let Message::Text(text) = socket.read().expect("command") else {
+            panic!("text command");
+        };
+        let command: Value = serde_json::from_str(&text).expect("json");
+        socket
+            .send(Message::Text(
+                json!({"id": command["id"], "result": {"targetId": "sibling-window"}})
+                    .to_string()
+                    .into(),
+            ))
+            .expect("reply");
+        command
+    });
+    let mut link = CdpLink::connect(&format!("ws://{address}/")).expect("connect");
+    let target = super::super::startup::create_page_target(&mut link, &AtomicBool::new(false), true, false);
+    drop(link);
+    let command = server.join().expect("server");
+    assert_eq!(target.as_deref(), Some("sibling-window"));
+    assert_eq!(command["method"], "Target.createTarget");
+    assert_eq!(command["params"], json!({"url": "about:blank", "newWindow": true}));
+}
+
+#[test]
 fn failed_auxiliary_target_close_keeps_ownership_until_retry_succeeds() {
     let (group, first, second, mut left, right) = pages();
     left.register_target("main");

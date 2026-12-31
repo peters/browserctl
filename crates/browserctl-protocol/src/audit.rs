@@ -219,6 +219,7 @@ pub enum BrowserAuditAction {
     Downloads,
     HandoffRequested,
     HandoffDone,
+    HandoffCancelled,
     SelectOption {
         index: u32,
     },

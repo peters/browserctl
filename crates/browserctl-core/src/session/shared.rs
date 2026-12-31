@@ -242,7 +242,7 @@ impl SharedBrowserSession {
 fn claim_initial_target(endpoint: &str, stop: &AtomicBool, background: bool) -> Option<String> {
     CdpLink::connect(endpoint).ok().and_then(|mut link| {
         super::startup::first_page_target(&mut link, stop)
-            .or_else(|| super::startup::create_page_target(&mut link, stop, background))
+            .or_else(|| super::startup::create_page_target(&mut link, stop, background, background))
     })
 }
 
