@@ -720,9 +720,7 @@ impl Driver {
         // keep frames flowing even after the press's active window lapses.
         let demand_frame = activity || matches!(input, crate::BrowserInput::MouseMove { buttons, .. } if buttons != 0);
         let result = if self.firefox_bidi() {
-            let mut payload = self.actions.payload(input);
-            payload["context"] = json!(self.context_id);
-            self.call_bidi("input.performActions", &payload, event_tx).map(|_| ())
+            self.perform_firefox_bidi_input(input, event_tx)
         } else if self.safari.is_some() {
             return self.queue_safari_input(input);
         } else {
@@ -748,6 +746,7 @@ impl Driver {
         self.panel_slot.file_chooser().invalidate();
         self.coordination_dirty = true;
         self.file_chooser = file_chooser::ChooserState::default();
+        self.actions.clear_active_context();
         self.advance_viewport_generation();
     }
 
@@ -1274,6 +1273,8 @@ mod tests {
         assert_eq!(prefs["widget.gtk.overlay-scrollbars.enabled"], false);
         assert_eq!(prefs["ui.useOverlayScrollbars"], 0);
         assert_eq!(prefs["remote.bidi.dismiss_file_pickers.enabled"], true);
+        assert_eq!(prefs["remote.events.async.mouse.enabled"], true);
+        assert_eq!(prefs["remote.events.async.wheel.enabled"], true);
         // A panel saves its page's downloads into its own folder, without a
         // prompt that an unattended panel cannot answer.
         let downloads = config.downloads_dir("panel");
@@ -1302,6 +1303,14 @@ mod tests {
         assert_eq!(
             visible["moz:firefoxOptions"]["prefs"]["remote.bidi.dismiss_file_pickers.enabled"],
             false
+        );
+        assert_eq!(
+            visible["moz:firefoxOptions"]["prefs"]["remote.events.async.mouse.enabled"],
+            true
+        );
+        assert_eq!(
+            visible["moz:firefoxOptions"]["prefs"]["remote.events.async.wheel.enabled"],
+            true
         );
         assert!(
             visible["moz:firefoxOptions"]["args"]

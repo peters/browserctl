@@ -128,6 +128,7 @@ impl Driver {
         let FrameTarget::Bidi { context, .. } = frame else {
             return Err(stale());
         };
+        self.switch_firefox_keyboard_context(context, events);
         let mut payload = self
             .actions
             .payload(BrowserInput::InsertText { text: value.to_owned() });
