@@ -975,3 +975,6 @@ fn list_and_panel_preserve_graphics_renderer() {
 
 #[path = "workspace_scope/remote_handoff.rs"]
 mod remote_handoff;
+
+#[path = "workspace_scope/handoff_cancel.rs"]
+mod handoff_cancel;

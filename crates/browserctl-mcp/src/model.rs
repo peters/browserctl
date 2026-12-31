@@ -867,17 +867,26 @@ pub(crate) struct HandoffInput {
     pub(crate) panel_id: String,
     /// Resume waiting on this request id from a handoff timeout, without creating
     /// another handoff or undoing a concurrent user hand-back. Requires `wait=true`
-    /// (the default). Omit for a new handoff.
+    /// (the default) unless `cancel=true`, where it guards cancellation against a
+    /// newer replacement request. Omit for a new handoff.
     pub(crate) resume_request_id: Option<String>,
-    /// Short user-facing explanation of why steering is needed.
-    pub(crate) reason: String,
+    /// Cancel an abandoned pending handoff without closing the panel, keeping its
+    /// browser session and ownership. Permitted only when no mirrored device
+    /// watches the panel (`mirror` absent) and `user_active` is false; refused
+    /// with `handoff_active` while anyone watches or steers.
+    pub(crate) cancel: Option<bool>,
+    /// Short user-facing explanation of why steering is needed. Required when
+    /// starting a new handoff; optional when `resume_request_id` or `cancel=true`
+    /// is set.
+    #[serde(default)]
+    pub(crate) reason: Option<String>,
     /// When false, return as soon as the handoff is requested. Default true
-    /// waits until the user hands the panel back.
+    /// waits until the user hands the panel back. Ignored when `cancel=true`.
     pub(crate) wait: Option<bool>,
     /// How long to wait for hand-back when `wait` is true (1000-3600000 ms,
     /// default 900000). Omit for human steering; do not use a short page-action
     /// timeout. Explicit short waits are for scripts/tests. Ignored when `wait`
-    /// is false.
+    /// is false or `cancel=true`.
     pub(crate) timeout_millis: Option<u64>,
 }
 

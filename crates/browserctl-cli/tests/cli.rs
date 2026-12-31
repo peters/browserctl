@@ -1029,6 +1029,77 @@ fn run_waits_for_hand_back_before_finishing_a_handoff_step() {
     assert_eq!(report["steps"][0]["result"]["handoff_pending"], false);
 }
 
+#[test]
+fn run_cancels_an_unwatched_handoff_and_refuses_when_mirror_watched() {
+    let home = tempfile::tempdir().expect("isolated home");
+    let panel_id = "cli-cancel-handoff-panel";
+    let manifest_path = manifest::manifest_path_for_root(&home.path().join(".horizon"), panel_id);
+    let seed = |watchers: Option<u32>| {
+        manifest::write_at(
+            &manifest_path,
+            &BrowserManifest {
+                panel_local_id: panel_id.to_string(),
+                owner: Some(manifest::ManifestOwner {
+                    name: "browser-cli-test".to_string(),
+                    tty: None,
+                    updated_at: 0,
+                }),
+                mirror: watchers.map(|watchers| manifest::ManifestMirror {
+                    watchers,
+                    picture_format: "H.264".to_string(),
+                    reason: None,
+                }),
+                handoff: Some(manifest::ManifestHandoff {
+                    request_id: "cli-req-1".to_string(),
+                    reason: "verify check".to_string(),
+                    requested_at: manifest::now_millis(),
+                    done: false,
+                }),
+                ..BrowserManifest::default()
+            },
+        )
+        .expect("write browser manifest");
+    };
+
+    let plan = home.path().join("cancel-handoff-plan.json");
+    std::fs::write(
+        &plan,
+        format!(
+            r#"{{"version":1,"steps":[{{"id":"cancel","tool":"browser_handoff","arguments":{{"panel_id":"{panel_id}","cancel":true}}}}]}}"#
+        ),
+    )
+    .expect("write cancel handoff plan");
+
+    // Refused while a mirror device watches the panel.
+    seed(Some(1));
+    let refused = run_command(home.path(), ["run", plan.to_str().expect("UTF-8 path")]);
+    assert!(!refused.status.success(), "watched handoff cancel must fail");
+    let refused_report: Value = serde_json::from_slice(&refused.stdout).expect("decode refused CLI report");
+    assert_eq!(refused_report["ok"], false, "{refused_report}");
+    assert!(
+        refused_report["steps"][0]["error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("handoff_active")),
+        "{refused_report}"
+    );
+    assert!(
+        manifest::read_at(&manifest_path)
+            .expect("manifest")
+            .handoff_pending()
+            .is_some()
+    );
+
+    // Succeeds once nobody watches the panel, keeping the panel manifest alive.
+    seed(None);
+    let ok = run_command(home.path(), ["run", plan.to_str().expect("UTF-8 path")]);
+    assert!(ok.status.success(), "stderr: {}", String::from_utf8_lossy(&ok.stderr));
+    let ok_report: Value = serde_json::from_slice(&ok.stdout).expect("decode CLI cancel report");
+    assert_eq!(ok_report["ok"], true, "{ok_report}");
+    assert_eq!(ok_report["steps"][0]["result"]["handoff_pending"], false);
+    assert_eq!(ok_report["steps"][0]["result"]["request_id"], "cli-req-1");
+    assert!(manifest::read_at(&manifest_path).expect("manifest").handoff.is_none());
+}
+
 fn run_command<const N: usize>(home: &std::path::Path, arguments: [&str; N]) -> std::process::Output {
     browser_cli()
         .args(arguments)

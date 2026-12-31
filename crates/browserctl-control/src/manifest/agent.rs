@@ -149,6 +149,61 @@ fn release_at(path: &Path, panel_local_id: &str, agent_name: &str) -> std::io::R
     Ok(released)
 }
 
+/// Validate a user-facing handoff reason without touching any manifest.
+///
+/// # Errors
+/// Returns `InvalidInput` when `reason` is empty, whitespace-only, oversized,
+/// or contains control characters.
+pub fn validate_handoff_reason(reason: &str) -> std::io::Result<()> {
+    validate_reason(reason)
+}
+
+/// Cancel a pending handoff only when nobody watches or steers the panel,
+/// keeping the panel, its browser session, and an active ownership claim for
+/// `identity`.
+///
+/// # Errors
+/// Returns `WouldBlock` while any mirrored device watches the panel or
+/// `user_is_active` is true, `PermissionDenied` when `identity` is outside the
+/// panel's workspace, another live owner holds the panel, or
+/// `expected_request_id` does not match the current handoff, or an I/O error.
+pub fn cancel_handoff(
+    panel_local_id: &str,
+    identity: AgentIdentity<'_>,
+    expected_request_id: Option<&str>,
+) -> std::io::Result<String> {
+    validate_actor(identity.actor)?;
+    if let Some(expected) = expected_request_id {
+        validate_request_id(expected)?;
+    }
+    let mut outcome = Ok((String::new(), false));
+    update(panel_local_id, |manifest| {
+        outcome = cancel_handoff_locked(manifest, identity, expected_request_id, now_millis());
+    })?;
+    let (request_id, cancelled_pending) = outcome?;
+    if cancelled_pending {
+        let audit_id = if request_id.is_empty() {
+            new_action_id()
+        } else {
+            request_id.clone()
+        };
+        if let Err(error) = super::audit::append(
+            &BrowserAuditEntry::new(
+                audit_id,
+                BrowserAuditActor::Agent {
+                    name: identity.actor.to_string(),
+                },
+                BrowserAuditStatus::Completed,
+                BrowserAuditAction::HandoffCancelled,
+            ),
+            panel_local_id,
+        ) {
+            tracing::warn!(target: "browser", "failed to append handoff cancel audit: {error}");
+        }
+    }
+    Ok(request_id)
+}
+
 /// Ask the user to steer the panel, pausing queued agent actions until the
 /// exact request is handed back.
 ///
@@ -406,6 +461,89 @@ pub fn enqueue_action(
             staged.keep = true;
         }
         Ok(action_id)
+    }
+}
+
+fn cancel_handoff_locked(
+    manifest: &mut BrowserManifest,
+    identity: AgentIdentity<'_>,
+    expected_request_id: Option<&str>,
+    now: i64,
+) -> std::io::Result<(String, bool)> {
+    permit(manifest, identity)?;
+    if manifest
+        .live_owner(now)
+        .is_some_and(|owner| owner.name != identity.actor)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "browser panel already has another live owner",
+        ));
+    }
+    if let Some(expected) = expected_request_id
+        && manifest
+            .handoff
+            .as_ref()
+            .is_none_or(|handoff| handoff.request_id != expected)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "handoff owner or request changed; inspect browser_panel before continuing",
+        ));
+    }
+    let (request_id, cancelled_pending) = if let Some(pending) = manifest.handoff_pending() {
+        if let Some(watchers) = manifest
+            .mirror
+            .as_ref()
+            .map(|mirror| mirror.watchers)
+            .filter(|&watchers| watchers > 0)
+        {
+            let noun = if watchers == 1 {
+                "device watches"
+            } else {
+                "devices watch"
+            };
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                format!(
+                    "cannot cancel while {watchers} mirrored {noun} this browser panel; wait for Done — hand back to agent"
+                ),
+            ));
+        }
+        if manifest.user_is_active(now) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "cannot cancel while the user is steering this browser panel",
+            ));
+        }
+        let id = pending.request_id.clone();
+        manifest.handoff = None;
+        (id, true)
+    } else {
+        let id = manifest
+            .handoff
+            .as_ref()
+            .map(|handoff| handoff.request_id.clone())
+            .unwrap_or_default();
+        (id, false)
+    };
+    let preserved_tty = manifest
+        .owner
+        .as_ref()
+        .filter(|owner| owner.name == identity.actor)
+        .and_then(|owner| owner.tty.clone());
+    set_owner(manifest, identity.actor, preserved_tty.as_deref(), now);
+    Ok((request_id, cancelled_pending))
+}
+
+fn validate_request_id(request_id: &str) -> std::io::Result<()> {
+    if request_id.trim().is_empty() || request_id.len() > MAX_ACTOR_BYTES || request_id.chars().any(char::is_control) {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "handoff request id must be a short printable value",
+        ))
+    } else {
+        Ok(())
     }
 }
 
@@ -889,6 +1027,105 @@ mod tests {
         assert_eq!(released.ownership_established, Some(true));
         assert!(released.handoff.is_none());
         assert!(!release_at(&path, "panel", "agent-a").unwrap());
+    }
+
+    #[test]
+    fn cancel_handoff_clears_unwatched_idle_handoff_and_refuses_watchers_or_active_steering() {
+        let now = now_millis();
+        let member = AgentIdentity::new("horizon:agent-a", Some("host-a"));
+        let other = AgentIdentity::new("horizon:agent-b", Some("host-a"));
+        let outsider = AgentIdentity::new("horizon:agent-c", Some("host-a"));
+        let base = || BrowserManifest {
+            panel_local_id: "panel".to_string(),
+            host: Some("host-a".to_string()),
+            workspace: Some(super::super::ManifestWorkspace::new(
+                "host-a",
+                "ws-a",
+                vec![member.actor.to_string(), other.actor.to_string()],
+            )),
+            owner: Some(ManifestOwner {
+                name: member.actor.to_string(),
+                tty: Some("pts/4".to_string()),
+                updated_at: now,
+            }),
+            handoff: Some(ManifestHandoff {
+                request_id: "req-1".to_string(),
+                reason: "complete check".to_string(),
+                requested_at: now,
+                done: false,
+            }),
+            ..BrowserManifest::default()
+        };
+
+        // Watched mirror refuses cancellation without touching handoff or owner.
+        let mut watched = base();
+        watched.mirror = Some(super::super::ManifestMirror {
+            watchers: 1,
+            picture_format: "H.264".to_string(),
+            reason: None,
+        });
+        let err = cancel_handoff_locked(&mut watched, member, None, now).expect_err("watched panel must refuse cancel");
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        assert!(watched.handoff_pending().is_some());
+
+        // Fresh user_active refuses cancellation even with zero mirror watchers.
+        let mut active = base();
+        active.user_active = true;
+        active.user_active_at = now;
+        let err = cancel_handoff_locked(&mut active, member, None, now).expect_err("active user must refuse cancel");
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        assert!(active.handoff_pending().is_some());
+
+        // Another live owner refuses cancellation.
+        let mut live_owned = base();
+        let err = cancel_handoff_locked(&mut live_owned, other, None, now).expect_err("foreign live owner must refuse");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(live_owned.handoff_pending().is_some());
+
+        // Workspace outsider is refused even after lease expiry.
+        let mut expired_for_outsider = base();
+        let err = cancel_handoff_locked(
+            &mut expired_for_outsider,
+            outsider,
+            None,
+            now + super::super::OWNER_TTL_MILLIS + 1,
+        )
+        .expect_err("outsider must be refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(err.to_string(), OUTSIDE_WORKSPACE_MESSAGE);
+
+        // Stale expected_request_id is refused without mutating state.
+        let mut wrong_id = base();
+        let err = cancel_handoff_locked(&mut wrong_id, member, Some("stale-id"), now)
+            .expect_err("mismatched request id must refuse");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(wrong_id.handoff_pending().is_some());
+
+        // Unwatched, inactive handoff cancels cleanly even after the owner's wait lease expired, preserving tty.
+        let mut unwatched = base();
+        let later = now + super::super::OWNER_TTL_MILLIS + 5;
+        let (cancelled_id, was_pending) =
+            cancel_handoff_locked(&mut unwatched, member, Some("req-1"), later).expect("cancel unwatched handoff");
+        assert_eq!(cancelled_id, "req-1");
+        assert!(was_pending);
+        assert!(unwatched.handoff.is_none());
+        assert_eq!(
+            unwatched.owner,
+            Some(ManifestOwner {
+                name: member.actor.to_string(),
+                tty: Some("pts/4".to_string()),
+                updated_at: later,
+            })
+        );
+
+        // Same-workspace peer can recover an orphaned unwatched handoff once the previous owner lease expired.
+        let mut orphaned = base();
+        let (reclaimed_id, was_pending) =
+            cancel_handoff_locked(&mut orphaned, other, None, later).expect("reclaim orphaned unwatched handoff");
+        assert_eq!(reclaimed_id, "req-1");
+        assert!(was_pending);
+        assert!(orphaned.handoff.is_none());
+        assert_eq!(orphaned.owner.as_ref().map(|o| o.name.as_str()), Some(other.actor));
     }
 
     #[test]

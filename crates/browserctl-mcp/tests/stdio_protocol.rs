@@ -365,6 +365,19 @@ fn assert_recovery_close_and_audit_contract(tools: &Value) {
             && description.contains("older_records_dropped")
     }));
     assert!(audit["inputSchema"].to_string().contains("after_event_id"));
+    let handoff = listed_tool(tools, "browser_handoff");
+    assert!(handoff["inputSchema"]["properties"].get("cancel").is_some());
+    assert!(
+        !handoff["inputSchema"]["required"]
+            .as_array()
+            .is_some_and(|required| required.iter().any(|name| name == "cancel" || name == "reason")),
+        "cancel and reason stay optional in schema so cancel and resume need no synthetic reason"
+    );
+    assert!(
+        handoff["description"]
+            .as_str()
+            .is_some_and(|text| text.contains("cancel=true") && text.contains("handoff_active"))
+    );
 }
 
 #[test]

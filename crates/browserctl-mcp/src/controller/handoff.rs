@@ -25,22 +25,43 @@ pub(crate) struct HandoffReceipt {
 }
 
 impl BrowserController {
-    /// Ask the user to steer `panel_id`. When `wait` is true (the agent
-    /// default), block until the live handoff is marked done (adopting a
-    /// replacement request id if a later `browser_handoff` superseded this
-    /// one), ownership is lost, the panel leaves the workspace, or
-    /// `timeout_millis` elapses.
+    /// Ask the user to steer `panel_id`, resume waiting on an existing request,
+    /// or cancel an abandoned unwatched handoff (`cancel == true`). When `wait`
+    /// is true (the agent default for new/resumed requests), block until the
+    /// live handoff is marked done or cleared, ownership is lost, the panel
+    /// leaves the workspace, or `timeout_millis` elapses.
     pub(crate) async fn request_handoff(
         &self,
         panel_id: &str,
-        reason: &str,
+        reason: Option<&str>,
         wait: bool,
         timeout_millis: Option<u64>,
         resume_request_id: Option<&str>,
+        cancel: bool,
     ) -> Result<HandoffReceipt, ControlError> {
         let started = Instant::now();
         let panel = self.authorized_manifest(panel_id)?;
         require_supported_handoff(&panel, self.bridged)?;
+        if cancel {
+            let request_id = match manifest::cancel_handoff(panel_id, self.identity(), resume_request_id) {
+                Ok(request_id) => request_id,
+                Err(source) if source.kind() == std::io::ErrorKind::WouldBlock => {
+                    return Err(ControlError::HandoffCancelRefused {
+                        message: source.to_string(),
+                    });
+                }
+                Err(source) => return Err(self.denied(panel_id, "could not cancel browser handoff", source)),
+            };
+            if let Some(ownership) = self.process_local_ownership.as_deref() {
+                ownership.remember(panel_id);
+            }
+            return Ok(HandoffReceipt {
+                panel_id: panel_id.to_string(),
+                request_id,
+                handoff_pending: false,
+                elapsed_millis: elapsed_millis(started),
+            });
+        }
         if let Some(request_id) = resume_request_id {
             if !wait {
                 return Err(ControlError::internal_io(
@@ -58,6 +79,9 @@ impl BrowserController {
                 .wait_for_handoff(panel_id, request_id.to_string(), started, timeout_millis)
                 .await;
         }
+        let reason = reason.unwrap_or_default();
+        manifest::validate_handoff_reason(reason)
+            .map_err(|source| ControlError::internal_io("could not request browser handoff", source))?;
         self.ensure_claim(panel_id)?;
         let request_id = manifest::request_handoff(panel_id, self.identity(), reason)
             .map_err(|source| self.denied(panel_id, "could not request browser handoff", source))?;
